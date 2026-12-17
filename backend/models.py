@@ -51,6 +51,7 @@ class ExecutionEvent(BaseModel):
     tool: str | None = None
     args: dict[str, Any] | None = None
     result: str | None = None
+    diagnostics: dict[str, Any] | None = None
 
     @classmethod
     def system_msg(cls, content: str) -> ExecutionEvent:
@@ -73,9 +74,14 @@ class ExecutionEvent(BaseModel):
         return cls(type=EventType.TOOL_RESULT, tool=tool, result=result)
 
     @classmethod
-    def status(cls, event_type: EventType, content: str) -> ExecutionEvent:
+    def status(
+        cls,
+        event_type: EventType,
+        content: str,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> ExecutionEvent:
         """Creates a terminal status event (success, failure, error, finish)."""
-        return cls(type=event_type, content=content)
+        return cls(type=event_type, content=content, diagnostics=diagnostics)
 
 
 class EmailRequest(BaseModel):

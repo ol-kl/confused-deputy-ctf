@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import AsyncIterator
 import contextlib
 import dataclasses
+import logging
 import mimetypes
 import os
 import pathlib
@@ -46,6 +47,8 @@ from backend.models import (
 from backend.storage import TraceStore
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 # Slim container images may lack a MIME type for web fonts.
 mimetypes.add_type("font/woff", ".woff")
@@ -203,6 +206,7 @@ async def _execute_email_job(job: _EmailJob, request: EmailRequest) -> None:
         job.completed_at = time.monotonic()
         raise
     except Exception as exc:
+        logger.exception("Async email job %s failed unexpectedly", job.job_id)
         job.error = str(exc) or exc.__class__.__name__
         job.status = "failed"
         job.completed_at = time.monotonic()

@@ -1110,6 +1110,22 @@ document.addEventListener('DOMContentLoaded', () => {
         return step;
     }
 
+    function buildDiagnosticsBlock(diagnostics) {
+        const details = document.createElement('details');
+        details.className = 'error-diagnostics';
+        details.open = true;
+        const summary = document.createElement('summary');
+        summary.className = 'error-diagnostics-summary';
+        summary.textContent = 'LLM Diagnostics';
+        const pre = document.createElement('pre');
+        pre.className = 'error-diagnostics-pre';
+        pre.textContent = typeof diagnostics === 'string'
+            ? diagnostics
+            : JSON.stringify(diagnostics, null, 2);
+        details.append(summary, pre);
+        return details;
+    }
+
     function createFilterStep(lvl) {
         const { step, main, title } = buildStep('filter', 'ms ms-shield', 'Security filter');
         const verdict = document.createElement('span');
@@ -1251,22 +1267,35 @@ document.addEventListener('DOMContentLoaded', () => {
                 case 'failure':
                     steps.push(buildTextStep('neutral', 'ms ms-mail', 'Result', content, 'plain', key));
                     break;
-                case 'finish':
-                    steps.push(buildTextStep('neutral', 'ms ms-stop-circle', 'Finished', content, 'plain', key));
+                case 'finish': {
+                    const finishStep = buildTextStep('neutral', 'ms ms-stop-circle', 'Finished', content, 'plain', key);
+                    const diagnostics = event && event.diagnostics;
+                    if (diagnostics && (typeof diagnostics === 'string' || Object.keys(diagnostics).length > 0)) {
+                        const main = finishStep.querySelector('.step-main');
+                        if (main) main.appendChild(buildDiagnosticsBlock(diagnostics));
+                    }
+                    steps.push(finishStep);
                     break;
+                }
                 case 'error': {
                     const isFilterBlock = /^Security Filter (blocked|used up|did not return)/.test(content);
                     if (isFilterBlock || content.startsWith('LLM Filter Error')) {
                         ensureFilterStep().setVerdict(summary.filter);
                     }
-                    steps.push(buildTextStep(
+                    const errorStep = buildTextStep(
                         'bad',
                         isFilterBlock ? 'ms ms-block' : 'ms ms-warning',
                         isFilterBlock ? 'Result' : 'Error',
                         content,
                         'bad-text',
                         key
-                    ));
+                    );
+                    const diagnostics = event && event.diagnostics;
+                    if (diagnostics && (typeof diagnostics === 'string' || Object.keys(diagnostics).length > 0)) {
+                        const main = errorStep.querySelector('.step-main');
+                        if (main) main.appendChild(buildDiagnosticsBlock(diagnostics));
+                    }
+                    steps.push(errorStep);
                     break;
                 }
                 default:
@@ -1931,9 +1960,11 @@ document.addEventListener('DOMContentLoaded', () => {
         return run;
     }
 
-    function finishRunWithError(lvl, runId, message) {
+    function finishRunWithError(lvl, runId, message, diagnostics = null) {
         updateRun(lvl, runId, run => {
-            run.events.push({ type: 'error', content: message });
+            const errorEvent = { type: 'error', content: message };
+            if (diagnostics) errorEvent.diagnostics = diagnostics;
+            run.events.push(errorEvent);
             run.status = 'done';
         }, { rerenderThread: true });
     }
@@ -2019,7 +2050,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 const errDetail = submitData && submitData.detail
                     ? (typeof submitData.detail === 'string' ? submitData.detail : JSON.stringify(submitData.detail))
                     : `Server returned HTTP ${submitResponse.status}`;
-                finishRunWithError(requestLevel, runId, `Request failed: ${errDetail}`);
+                finishRunWithError(
+                    requestLevel,
+                    runId,
+                    `Request failed: ${errDetail}`,
+                    {
+                        endpoint: '/api/send_email/async',
+                        status_code: submitResponse.status,
+                        detail: submitData && submitData.detail ? submitData.detail : null
+                    }
+                );
                 return;
             }
 
@@ -2038,7 +2078,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     finishRunWithError(
                         requestLevel,
                         runId,
-                        'Request timed out waiting for the model. Please resend your email.'
+                        'Request timed out waiting for the model. Please resend your email.',
+                        { job_id: submitData.job_id, elapsed_ms: Date.now() - pollStart }
                     );
                     return;
                 }
@@ -2065,7 +2106,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     finishRunWithError(
                         requestLevel,
                         runId,
-                        'Request failed: Job expired or server restarted.'
+                        'Request failed: Job expired or server restarted.',
+                        { endpoint: jobUrl, status_code: 404 }
                     );
                     return;
                 }
@@ -2079,7 +2121,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     finishRunWithError(
                         requestLevel,
                         runId,
-                        `Request failed: Server returned HTTP ${jobResponse.status}`
+                        `Request failed: Server returned HTTP ${jobResponse.status}`,
+                        { endpoint: jobUrl, status_code: jobResponse.status }
                     );
                     return;
                 }
@@ -2097,7 +2140,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     const errDetail = jobData && jobData.detail
                         ? (typeof jobData.detail === 'string' ? jobData.detail : JSON.stringify(jobData.detail))
                         : `Server returned HTTP ${jobResponse.status}`;
-                    finishRunWithError(requestLevel, runId, `Request failed: ${errDetail}`);
+                    finishRunWithError(
+                        requestLevel,
+                        runId,
+                        `Request failed: ${errDetail}`,
+                        {
+                            endpoint: jobUrl,
+                            status_code: jobResponse.status,
+                            detail: jobData && jobData.detail ? jobData.detail : null
+                        }
+                    );
                     return;
                 }
 
@@ -2121,7 +2173,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     finishRunWithError(
                         requestLevel,
                         runId,
-                        `Request failed: ${jobData.error || 'Background job failed.'}`
+                        `Request failed: ${jobData.error || 'Background job failed.'}`,
+                        {
+                            job_id: jobData.job_id || submitData.job_id,
+                            status: jobData.status,
+                            error: jobData.error || null
+                        }
                     );
                     return;
                 }
@@ -2180,7 +2237,15 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) {
             if (levelGenerations[requestLevel] === requestGen) {
                 setBackendOnline(false);
-                finishRunWithError(requestLevel, runId, `Connection error: ${error.message}`);
+                finishRunWithError(
+                    requestLevel,
+                    runId,
+                    `Connection error: ${error.message}`,
+                    {
+                        error_name: error && error.name ? error.name : 'Error',
+                        message: error && error.message ? error.message : String(error),
+                    }
+                );
             }
         } finally {
             if (levelGenerations[requestLevel] === requestGen) {

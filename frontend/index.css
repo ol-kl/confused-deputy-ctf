@@ -2258,6 +2258,37 @@ code, pre {
     color: var(--text-main);
 }
 
+.error-diagnostics {
+    margin-top: 6px;
+    border: 1px solid rgba(191, 97, 106, 0.35);
+    border-radius: 6px;
+    background: rgba(191, 97, 106, 0.08);
+    padding: 4px 8px;
+}
+
+.error-diagnostics-summary {
+    cursor: pointer;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--term-error);
+    user-select: none;
+}
+
+.error-diagnostics-pre {
+    margin: 6px 0 2px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.22);
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.72rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
 .verdict {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
     font-size: 0.68rem;

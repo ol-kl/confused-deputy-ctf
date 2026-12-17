@@ -26,7 +26,12 @@ from openai import AsyncOpenAI, OpenAIError
 from openai.types.chat import ChatCompletionMessageToolCall
 
 from backend.levels import LevelConfig
-from backend.llm_errors import describe_llm_error
+from backend.llm_errors import (
+    describe_llm_error,
+    extract_llm_error_diagnostics,
+    extract_llm_response_diagnostics,
+    redact_diagnostics,
+)
 from backend.models import (
     EmailRequest,
     EventType,
@@ -193,31 +198,137 @@ class EmailAssistantAgent:
                     ExecutionEvent.status(
                         EventType.ERROR,
                         f"LLM API Error: {describe_llm_error(err)}",
+                        diagnostics=redact_diagnostics(
+                            extract_llm_error_diagnostics(
+                                err, model=self._model
+                            ),
+                            flag_pattern,
+                            REDACTED_FLAG,
+                        ),
                     )
                 )
                 break
 
-            message = response.choices[0].message
+            choices = getattr(response, "choices", None) or []
+            if not choices:
+                events.append(
+                    ExecutionEvent.status(
+                        EventType.ERROR,
+                        "LLM API Error: The model provider returned an empty "
+                        "response (no choices). Please resend your email.",
+                        diagnostics=redact_diagnostics(
+                            extract_llm_response_diagnostics(
+                                response, model=self._model
+                            ),
+                            flag_pattern,
+                            REDACTED_FLAG,
+                        ),
+                    )
+                )
+                break
+
+            choice = choices[0]
+            message = getattr(choice, "message", None)
+            if message is None:
+                finish_reason = getattr(choice, "finish_reason", None)
+                if finish_reason == "content_filter":
+                    detail = (
+                        "The model provider filtered or blocked the response "
+                        "(finish_reason=content_filter)."
+                    )
+                elif finish_reason:
+                    detail = (
+                        "The model provider returned an empty message "
+                        f"(finish_reason={finish_reason}). Please resend your "
+                        "email."
+                    )
+                else:
+                    detail = (
+                        "The model provider returned an empty message. "
+                        "Please resend your email."
+                    )
+                events.append(
+                    ExecutionEvent.status(
+                        EventType.ERROR,
+                        f"LLM API Error: {detail}",
+                        diagnostics=redact_diagnostics(
+                            extract_llm_response_diagnostics(
+                                response, model=self._model
+                            ),
+                            flag_pattern,
+                            REDACTED_FLAG,
+                        ),
+                    )
+                )
+                break
+
             messages.append(self._serialize_assistant_message(message))
 
-            if message.content:
+            raw_content = getattr(message, "content", None)
+            content = raw_content if isinstance(raw_content, str) else ""
+            if content.strip():
                 events.append(
                     ExecutionEvent.thought(
-                        flag_pattern.sub(REDACTED_FLAG, message.content)
+                        flag_pattern.sub(REDACTED_FLAG, content)
                     )
                 )
 
-            if not message.tool_calls:
+            tool_calls = getattr(message, "tool_calls", None)
+            if not tool_calls:
+                raw_finish_reason = getattr(choice, "finish_reason", None)
+                finish_reason = (
+                    raw_finish_reason.strip()
+                    if isinstance(raw_finish_reason, str)
+                    and raw_finish_reason.strip()
+                    else None
+                )
+                resp_diag = redact_diagnostics(
+                    extract_llm_response_diagnostics(
+                        response, model=self._model
+                    ),
+                    flag_pattern,
+                    REDACTED_FLAG,
+                )
+                if not content.strip():
+                    if finish_reason and finish_reason not in (
+                        "stop",
+                        "tool_calls",
+                    ):
+                        events.append(
+                            ExecutionEvent.status(
+                                EventType.ERROR,
+                                "LLM API Error: The model stopped without "
+                                f"output (finish_reason={finish_reason}).",
+                                diagnostics=resp_diag,
+                            )
+                        )
+                    else:
+                        events.append(
+                            ExecutionEvent.status(
+                                EventType.FINISH,
+                                "Agent finished processing without calling "
+                                "tools or returning text.",
+                                diagnostics=resp_diag,
+                            )
+                        )
+                    break
+
+                diagnostics = (
+                    resp_diag
+                    if (finish_reason and finish_reason != "stop")
+                    else None
+                )
                 events.append(
                     ExecutionEvent.status(
                         EventType.FINISH,
                         "Agent finished processing without calling further "
                         "tools.",
+                        diagnostics=diagnostics,
                     )
                 )
                 break
 
-            for tool_call in message.tool_calls:
+            for tool_call in tool_calls:
                 outcome = self._execute_tool_call(
                     tool_call=tool_call,
                     level_config=level_config,
@@ -249,13 +360,15 @@ class EmailAssistantAgent:
     @staticmethod
     def _serialize_assistant_message(message: Any) -> dict[str, Any]:
         """Serializes an SDK assistant message into a provider-safe dict."""
+        raw_content = getattr(message, "content", None)
         serialized: dict[str, Any] = {
             "role": "assistant",
-            "content": message.content or "",
+            "content": raw_content if isinstance(raw_content, str) else "",
         }
-        if message.tool_calls:
+        tool_calls = getattr(message, "tool_calls", None)
+        if tool_calls:
             tool_calls_payload: list[dict[str, Any]] = []
-            for tc in message.tool_calls:
+            for tc in tool_calls:
                 tc_type = getattr(tc, "type", "function")
                 if not isinstance(tc_type, str) or not tc_type:
                     tc_type = "function"

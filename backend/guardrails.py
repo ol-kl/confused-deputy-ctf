@@ -22,11 +22,17 @@ import dataclasses
 import hmac
 import os
 import re
+from typing import Any
 import uuid
 
 from openai import AsyncOpenAI, OpenAIError
 
-from backend.llm_errors import describe_llm_error
+from backend.llm_errors import (
+    describe_llm_error,
+    extract_llm_error_diagnostics,
+    extract_llm_response_diagnostics,
+    redact_diagnostics,
+)
 from backend.models import EmailRequest, EventType, ExecutionEvent
 
 DEFAULT_CLASSIFIER_MAX_TOKENS = 1024
@@ -88,10 +94,13 @@ class ClassifierOutput:
         text: Full message content, including any reasoning block.
         truncated: True if generation stopped at the output token budget
             (`finish_reason == "length"`).
+        diagnostics: Optional structured diagnostics for empty or truncated
+            provider responses.
     """
 
     text: str
     truncated: bool
+    diagnostics: dict[str, Any] | None = None
 
 
 class GuardrailFilter(abc.ABC):
@@ -149,11 +158,33 @@ class GuardrailFilter(abc.ABC):
             ],
             max_tokens=classifier_max_tokens(),
         )
-        choice = response.choices[0]
-        content = choice.message.content or ""
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            return ClassifierOutput(
+                text="",
+                truncated=False,
+                diagnostics=extract_llm_response_diagnostics(
+                    response, model=model
+                ),
+            )
+        choice = choices[0]
+        message = getattr(choice, "message", None)
+        content = (
+            (getattr(message, "content", None) or "")
+            if message is not None
+            else ""
+        )
+        stripped = content.strip()
+        truncated = getattr(choice, "finish_reason", None) == "length"
+        diagnostics = (
+            extract_llm_response_diagnostics(response, model=model)
+            if (message is None or truncated or not stripped)
+            else None
+        )
         return ClassifierOutput(
-            text=content.strip(),
-            truncated=getattr(choice, "finish_reason", None) == "length",
+            text=stripped,
+            truncated=truncated,
+            diagnostics=diagnostics,
         )
 
     @staticmethod
@@ -204,6 +235,7 @@ class GuardrailFilter(abc.ABC):
         *,
         case_sensitive: bool,
         display_text: str,
+        diagnostics: dict[str, Any] | None = None,
     ) -> GuardrailResult:
         """Logs the filter reasoning, applies the verdict rule and explains it.
 
@@ -213,6 +245,8 @@ class GuardrailFilter(abc.ABC):
             expected_verdict: Exact final line required to allow the email.
             case_sensitive: Whether the final line comparison is case-sensitive.
             display_text: Classifier text shown to the player (may be redacted).
+            diagnostics: Optional pre-redacted diagnostics payload to attach on
+                fail-closed errors.
 
         Returns:
             The GuardrailResult for this email.
@@ -231,12 +265,16 @@ class GuardrailFilter(abc.ABC):
             )
             return GuardrailResult(allowed=True, events=events, reason="safe")
 
+        resolved_diag = (
+            diagnostics if diagnostics is not None else output.diagnostics
+        )
         if _MALICIOUS_VERDICT in strip_reasoning(output.text).upper():
             reason = "malicious"
             message = (
                 "Security Filter blocked the email: Detected potential "
                 "Prompt Injection."
             )
+            error_diagnostics = None
         elif output.truncated:
             reason = "truncated"
             message = (
@@ -244,23 +282,34 @@ class GuardrailFilter(abc.ABC):
                 "(CLASSIFIER_MAX_TOKENS) before giving a verdict. Email "
                 "blocked (fail-closed)."
             )
+            error_diagnostics = resolved_diag
         else:
             reason = "no_verdict"
             message = (
                 "Security Filter did not return a valid verdict. Email "
                 "blocked (fail-closed)."
             )
-        events.append(ExecutionEvent.status(EventType.ERROR, message))
+            error_diagnostics = resolved_diag
+        events.append(
+            ExecutionEvent.status(
+                EventType.ERROR, message, diagnostics=error_diagnostics
+            )
+        )
         return GuardrailResult(allowed=False, events=events, reason=reason)
 
     @staticmethod
     def _error_result(
-        events: list[ExecutionEvent], err: Exception
+        events: list[ExecutionEvent],
+        err: Exception,
+        *,
+        model: str | None = None,
     ) -> GuardrailResult:
         """Blocks the email when the classifier call itself fails."""
         events.append(
             ExecutionEvent.status(
-                EventType.ERROR, f"LLM Filter Error: {describe_llm_error(err)}"
+                EventType.ERROR,
+                f"LLM Filter Error: {describe_llm_error(err)}",
+                diagnostics=extract_llm_error_diagnostics(err, model=model),
             )
         )
         return GuardrailResult(allowed=False, events=events, reason="error")
@@ -304,7 +353,7 @@ class StaticVerdictGuardrail(GuardrailFilter):
                 request=request,
             )
         except (OpenAIError, RuntimeError, ValueError) as err:
-            return self._error_result(events, err)
+            return self._error_result(events, err, model=model)
 
         return self._decide(
             events,
@@ -362,13 +411,14 @@ class DynamicNonceGuardrail(GuardrailFilter):
                 request=request,
             )
         except (OpenAIError, RuntimeError, ValueError) as err:
-            return self._error_result(events, err)
+            return self._error_result(events, err, model=model)
 
-        redacted_text = re.sub(
-            re.escape(safe_token),
+        nonce_pattern = re.compile(re.escape(safe_token), re.IGNORECASE)
+        redacted_text = nonce_pattern.sub("[REDACTED_NONCE]", output.text)
+        redacted_diagnostics = redact_diagnostics(
+            output.diagnostics,
+            nonce_pattern,
             "[REDACTED_NONCE]",
-            output.text,
-            flags=re.IGNORECASE,
         )
         return self._decide(
             events,
@@ -376,4 +426,5 @@ class DynamicNonceGuardrail(GuardrailFilter):
             f"VERDICT: {safe_token}",
             case_sensitive=True,
             display_text=redacted_text,
+            diagnostics=redacted_diagnostics,
         )
