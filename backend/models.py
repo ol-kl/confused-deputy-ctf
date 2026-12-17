@@ -84,6 +84,30 @@ class ExecutionEvent(BaseModel):
         return cls(type=event_type, content=content, diagnostics=diagnostics)
 
 
+class ModelRequestProfile(BaseModel):
+    """Effective provider request profile applied to a selectable model."""
+
+    reasoning_effort: str | None = None
+    include_thoughts: bool = False
+
+
+class ModelOption(BaseModel):
+    """Selectable LLM model descriptor exposed by GET /api/models."""
+
+    id: str
+    label: str
+    provider_family: str
+    description: str
+    profile: ModelRequestProfile
+
+
+class ModelsResponse(BaseModel):
+    """Catalog of selectable LLM models and the configured default model."""
+
+    default_model: str
+    models: list[ModelOption]
+
+
 class EmailRequest(BaseModel):
     """Inbound email payload submitted by the user to the AI assistant.
 
@@ -173,3 +197,4 @@ class EmailJobStatusResponse(BaseModel):
     status: JobStatus
     result: SendEmailResponse | None = None
     error: str | None = None
+

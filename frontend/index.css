@@ -1391,6 +1391,154 @@ code, pre {
     border-color: var(--accent-primary);
 }
 
+/* Per-Level LLM Model Selector */
+.model-selector-box {
+    background-color: var(--bg-dark);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.2s ease;
+}
+
+.model-selector-box.is-locked {
+    border-color: var(--border-subtle);
+}
+
+.model-selector-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.model-selector-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: #fff;
+    min-width: 0;
+}
+
+.model-selector-label i {
+    color: var(--teal);
+    flex-shrink: 0;
+}
+
+.model-lock-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background-color: var(--amber-soft);
+    border: 1px solid var(--amber-border);
+    color: var(--amber);
+    font-size: 0.68rem;
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.model-lock-badge[hidden] {
+    display: none;
+}
+
+.model-lock-badge i {
+    font-size: 0.72rem;
+}
+
+.model-select-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+
+.model-select {
+    width: 100%;
+    min-width: 0;
+    color-scheme: dark;
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: 7px;
+    color: var(--text-main);
+    font-family: inherit;
+    font-size: 0.8rem;
+    font-weight: 500;
+    line-height: 1.35;
+    padding: 7px 28px 7px 9px;
+    cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    white-space: nowrap;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.model-select:hover:not(:disabled) {
+    border-color: var(--text-muted);
+    background-color: var(--bg-elevated);
+}
+
+.model-select:focus {
+    border-color: var(--teal);
+}
+
+.model-select:focus:not(:focus-visible) {
+    outline: none;
+}
+
+.model-select:disabled {
+    background-color: var(--bg-code);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+    cursor: not-allowed;
+    opacity: 0.85;
+}
+
+.model-select option {
+    background-color: var(--bg-panel);
+    color: var(--text-main);
+}
+
+.model-select-chevron {
+    position: absolute;
+    right: 9px;
+    pointer-events: none;
+    color: var(--text-muted);
+    font-size: 0.95rem;
+    transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+.model-select:hover:not(:disabled) + .model-select-chevron {
+    color: var(--text-main);
+}
+
+.model-select:disabled + .model-select-chevron {
+    opacity: 0.45;
+}
+
+.model-selector-hint {
+    font-size: 0.71rem;
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+
+.model-selector-box.is-locked .model-selector-hint {
+    color: var(--amber);
+}
+
+.model-selector-box.is-error .model-selector-hint {
+    color: var(--term-error);
+}
+
 /* Secret Flag Verification Box */
 /* Compact manual flag check at the bottom of the sidebar */
 .secret-verification-box {
@@ -2713,6 +2861,7 @@ body.is-resizing-row * {
 .btn-solid-teal:focus-visible,
 .auto-submit-flag-btn:focus-visible,
 .secret-input-group button:focus-visible,
+.model-select:focus-visible,
 .level-item:focus-visible,
 .start-challenge-btn:focus-visible,
 .ws-tool-btn:focus-visible,

@@ -35,11 +35,19 @@ from openai import AsyncOpenAI
 
 from backend.agent import EmailAssistantAgent
 from backend.levels import get_level_config, verify_level_secret
+from backend.model_catalog import (
+    allowed_model_ids,
+    get_selectable_models,
+    resolve_effective_profile,
+)
 from backend.models import (
     EmailJobAcceptedResponse,
     EmailJobStatusResponse,
     EmailRequest,
     JobStatus,
+    ModelOption,
+    ModelRequestProfile,
+    ModelsResponse,
     SecretCheckRequest,
     SecretCheckResponse,
     SendEmailResponse,
@@ -154,6 +162,28 @@ class _EmailJob:
 _email_jobs: dict[str, _EmailJob] = {}
 
 
+def _default_model_id() -> str:
+    """Returns the normalized configured default model identifier."""
+    return OPENAI_MODEL.strip() or DEFAULT_OPENAI_MODEL
+
+
+def _resolve_model_id(requested_model: str | None) -> str:
+    """Validates and resolves the LLM model identifier for an email request."""
+    default_model = _default_model_id()
+    if requested_model is None:
+        return default_model
+    candidate = requested_model.strip()
+    if candidate not in allowed_model_ids(default_model):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported model '{candidate}'. "
+                "Fetch GET /api/models for allowed models."
+            ),
+        )
+    return candidate
+
+
 def _prune_email_jobs() -> None:
     """Drops expired or excess finished jobs from the in-memory store."""
     now = time.monotonic()
@@ -181,15 +211,24 @@ def _prune_email_jobs() -> None:
             _email_jobs.pop(job_id, None)
 
 
-async def _execute_email_job(job: _EmailJob, request: EmailRequest) -> None:
+async def _execute_email_job(
+    job: _EmailJob,
+    request: EmailRequest,
+    *,
+    model: str | None = None,
+) -> None:
     """Runs an email challenge request in the background and updates job state."""
     level_config = get_level_config(request.level)
+    resolved_model = (
+        model if model is not None else _resolve_model_id(request.model)
+    )
     try:
         async with request_limiter:
             job.status = "running"
             result = await assistant_agent.process_email(
                 request=request,
                 level_config=level_config,
+                model=resolved_model,
             )
         await asyncio.to_thread(
             trace_store.record_trace,
@@ -242,6 +281,32 @@ app = FastAPI(
 )
 
 
+@app.get(
+    "/api/models",
+    response_model=ModelsResponse,
+)
+def list_models(response: Response) -> ModelsResponse:
+    """Returns the selectable LLM model catalog and the default model."""
+    response.headers["Cache-Control"] = "no-store"
+    default_model = _default_model_id()
+    options: list[ModelOption] = []
+    for spec in get_selectable_models(default_model):
+        effort, include_thoughts = resolve_effective_profile(spec.id)
+        options.append(
+            ModelOption(
+                id=spec.id,
+                label=spec.label,
+                provider_family=spec.provider_family,
+                description=spec.description,
+                profile=ModelRequestProfile(
+                    reasoning_effort=effort,
+                    include_thoughts=include_thoughts,
+                ),
+            )
+        )
+    return ModelsResponse(default_model=default_model, models=options)
+
+
 @app.post(
     "/api/send_email",
     response_model=SendEmailResponse,
@@ -266,11 +331,13 @@ async def send_email(
         A SendEmailResponse with execution telemetry events, leak status, and
         any outgoing response email.
     """
+    resolved_model = _resolve_model_id(request.model)
     level_config = get_level_config(request.level)
     async with request_limiter:
         result = await assistant_agent.process_email(
             request=request,
             level_config=level_config,
+            model=resolved_model,
         )
     background_tasks.add_task(
         trace_store.record_trace,
@@ -290,10 +357,13 @@ async def send_email_async(
     request: EmailRequest,
 ) -> EmailJobAcceptedResponse:
     """Queues an incoming email for background processing and returns a job ID."""
+    resolved_model = _resolve_model_id(request.model)
     _prune_email_jobs()
     job = _EmailJob(job_id=uuid.uuid4().hex)
     _email_jobs[job.job_id] = job
-    job.task = asyncio.create_task(_execute_email_job(job, request))
+    job.task = asyncio.create_task(
+        _execute_email_job(job, request, model=resolved_model)
+    )
     return EmailJobAcceptedResponse(job_id=job.job_id, status=job.status)
 
 

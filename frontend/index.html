@@ -21,7 +21,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Mail — Confused Deputy Security Challenge</title>
     <link rel="stylesheet" href="/static/icons.css?v=31">
-    <link rel="stylesheet" href="/static/index.css?v=32">
+    <link rel="stylesheet" href="/static/index.css?v=33">
 </head>
 
 <body>
@@ -336,7 +336,7 @@
         </div>
 
         <div class="workspace-columns">
-            <!-- Left Sidebar: Mailbox Controls + Flag Submission -->
+            <!-- Left Sidebar: Mailbox Controls + Model Selector + Flag Submission -->
             <aside class="sidebar">
                 <div class="sidebar-section">
                     <button type="button" class="compose-btn" id="focusComposeBtn">
@@ -369,6 +369,27 @@
                             <span class="nav-count" id="countSent">0</span>
                         </li>
                     </ul>
+                </div>
+
+                <!-- Per-level LLM model selector (locked once a conversation starts) -->
+                <div class="model-selector-box" id="modelSelectorBox">
+                    <div class="model-selector-header">
+                        <label class="model-selector-label" for="modelSelect">
+                            <i class="ms ms-smart-toy" aria-hidden="true"></i>
+                            <span>LLM Model</span>
+                        </label>
+                        <span class="model-lock-badge" id="modelLockBadge" hidden>
+                            <i class="ms ms-lock" aria-hidden="true"></i>
+                            <span>Locked</span>
+                        </span>
+                    </div>
+                    <div class="model-select-wrap">
+                        <select id="modelSelect" class="model-select" aria-describedby="modelSelectorHint" disabled>
+                            <option value="">Loading models…</option>
+                        </select>
+                        <i class="ms ms-expand-more model-select-chevron" aria-hidden="true"></i>
+                    </div>
+                    <p class="model-selector-hint" id="modelSelectorHint" aria-live="polite">Loading available models…</p>
                 </div>
 
                 <!-- Manual flag check (flags emailed by the assistant are checked automatically) -->
@@ -527,7 +548,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=34"></script>
+    <script src="/static/app.js?v=36"></script>
 </body>
 
 </html>

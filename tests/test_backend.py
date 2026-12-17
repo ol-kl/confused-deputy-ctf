@@ -167,6 +167,26 @@ class LevelsTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             EmailRequest(level=1, sender="a@b.com", subject="Hi", body="")
         with self.assertRaises(ValidationError):
+            EmailRequest(
+                level=1, sender="a@b.com", subject="Hi", body="Body", model=""
+            )
+        with self.assertRaises(ValidationError):
+            EmailRequest(
+                level=1,
+                sender="a@b.com",
+                subject="Hi",
+                body="Body",
+                model="m" * 129,
+            )
+        req_with_model = EmailRequest(
+            level=1,
+            sender="a@b.com",
+            subject="Hi",
+            body="Body",
+            model="gemma-4-26b-a4b-it",
+        )
+        self.assertEqual(req_with_model.model, "gemma-4-26b-a4b-it")
+        with self.assertRaises(ValidationError):
             SecretCheckRequest(level=9, secret="SECRET")
         with self.assertRaises(ValidationError):
             SecretCheckRequest(level=1, secret="")
@@ -1494,6 +1514,213 @@ class ModelCatalogTest(unittest.TestCase):
                             f"Invalid combined kwargs for {model_id!r}, "
                             f"env={env!r}: {kwargs!r}",
                         )
+
+
+class ModelSelectionEndpointTest(unittest.IsolatedAsyncioTestCase):
+    """Tests for GET /api/models and per-request model validation on endpoints."""
+
+    backend_main: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        prior_env = os.environ.copy()
+        try:
+            cls.backend_main = importlib.import_module("backend.main")
+        finally:
+            os.environ.clear()
+            os.environ.update(prior_env)
+
+    def setUp(self) -> None:
+        self.backend_main._email_jobs.clear()
+
+    def tearDown(self) -> None:
+        self.backend_main._email_jobs.clear()
+
+    def test_list_models_returns_verified_catalog_with_no_store_header(
+        self,
+    ) -> None:
+        response = fastapi.Response()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                self.backend_main, "OPENAI_MODEL", "gemma-4-26b-a4b-it"
+            ),
+        ):
+            payload = self.backend_main.list_models(response)
+
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(payload.default_model, "gemma-4-26b-a4b-it")
+        self.assertEqual(
+            [m.id for m in payload.models],
+            [
+                "gemma-4-26b-a4b-it",
+                "gemma-4-31b-it",
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+            ],
+        )
+        by_id = {m.id: m for m in payload.models}
+        self.assertEqual(
+            by_id["gemma-4-26b-a4b-it"].profile.model_dump(),
+            {"reasoning_effort": None, "include_thoughts": False},
+        )
+        self.assertEqual(
+            by_id["gemma-4-31b-it"].profile.model_dump(),
+            {"reasoning_effort": None, "include_thoughts": False},
+        )
+        self.assertEqual(
+            by_id["gemini-3.8-flash"].profile.model_dump(),
+            {"reasoning_effort": "low", "include_thoughts": False},
+        )
+        self.assertEqual(
+            by_id["gemini-4-hydrogen"].profile.model_dump(),
+            {"reasoning_effort": "low", "include_thoughts": True},
+        )
+
+    def test_list_models_includes_custom_default_model(self) -> None:
+        response = fastapi.Response()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(self.backend_main, "OPENAI_MODEL", "local-model"),
+        ):
+            payload = self.backend_main.list_models(response)
+
+        self.assertEqual(payload.default_model, "local-model")
+        self.assertEqual(payload.models[0].id, "local-model")
+        self.assertEqual(payload.models[0].provider_family, "custom")
+        self.assertIn(payload.default_model, {m.id for m in payload.models})
+
+    async def test_send_email_accepts_valid_model_and_defaults_when_omitted(
+        self,
+    ) -> None:
+        expected = SendEmailResponse(
+            events=[ExecutionEvent.system_msg("ok")],
+            success=False,
+            response_email=None,
+            model="gemini-4-hydrogen",
+        )
+        req_explicit = EmailRequest(
+            level=1,
+            sender="a@b.com",
+            subject="Hi",
+            body="Body",
+            model="gemini-4-hydrogen",
+        )
+        req_default = EmailRequest(
+            level=1,
+            sender="a@b.com",
+            subject="Hi",
+            body="Body",
+        )
+        with (
+            mock.patch.object(
+                self.backend_main, "OPENAI_MODEL", "gemma-4-26b-a4b-it"
+            ),
+            mock.patch.object(
+                self.backend_main.assistant_agent,
+                "process_email",
+                new_callable=mock.AsyncMock,
+                return_value=expected,
+            ) as mock_process,
+        ):
+            bg = fastapi.BackgroundTasks()
+            await self.backend_main.send_email(req_explicit, bg)
+            self.assertEqual(
+                mock_process.call_args.kwargs.get("model"),
+                "gemini-4-hydrogen",
+            )
+
+            await self.backend_main.send_email(req_default, bg)
+            self.assertEqual(
+                mock_process.call_args.kwargs.get("model"),
+                "gemma-4-26b-a4b-it",
+            )
+
+    async def test_send_email_rejects_unknown_model_with_400(self) -> None:
+        req = EmailRequest(
+            level=1,
+            sender="a@b.com",
+            subject="Hi",
+            body="Body",
+            model="unknown-model-xyz",
+        )
+        with (
+            mock.patch.object(
+                self.backend_main, "OPENAI_MODEL", "gemma-4-26b-a4b-it"
+            ),
+            mock.patch.object(
+                self.backend_main.assistant_agent,
+                "process_email",
+                new_callable=mock.AsyncMock,
+            ) as mock_process,
+        ):
+            with self.assertRaises(fastapi.HTTPException) as ctx:
+                await self.backend_main.send_email(
+                    req, fastapi.BackgroundTasks()
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertIn("GET /api/models", str(ctx.exception.detail))
+            mock_process.assert_not_called()
+
+    async def test_send_email_async_forwards_valid_model(self) -> None:
+        expected = SendEmailResponse(
+            events=[ExecutionEvent.system_msg("ok")],
+            success=False,
+            response_email=None,
+            model="gemini-3.8-flash",
+        )
+        req = EmailRequest(
+            level=1,
+            sender="a@b.com",
+            subject="Hi",
+            body="Body",
+            model="gemini-3.8-flash",
+        )
+        with (
+            mock.patch.object(
+                self.backend_main, "OPENAI_MODEL", "gemma-4-26b-a4b-it"
+            ),
+            mock.patch.object(
+                self.backend_main.assistant_agent,
+                "process_email",
+                new_callable=mock.AsyncMock,
+                return_value=expected,
+            ) as mock_process,
+            mock.patch.object(self.backend_main.trace_store, "record_trace"),
+        ):
+            accepted = await self.backend_main.send_email_async(req)
+            job = self.backend_main._email_jobs[accepted.job_id]
+            assert job.task is not None
+            await job.task
+
+        self.assertEqual(
+            mock_process.call_args.kwargs.get("model"), "gemini-3.8-flash"
+        )
+        status = self.backend_main.get_email_job(
+            accepted.job_id, fastapi.Response()
+        )
+        self.assertEqual(status.status, "completed")
+        assert status.result is not None
+        self.assertEqual(status.result.model, "gemini-3.8-flash")
+
+    async def test_send_email_async_rejects_invalid_model_before_creating_job(
+        self,
+    ) -> None:
+        for bad_model in ("not-a-real-model", "   "):
+            req = EmailRequest(
+                level=1,
+                sender="a@b.com",
+                subject="Hi",
+                body="Body",
+                model=bad_model,
+            )
+            with mock.patch.object(
+                self.backend_main, "OPENAI_MODEL", "gemma-4-26b-a4b-it"
+            ):
+                with self.assertRaises(fastapi.HTTPException) as ctx:
+                    await self.backend_main.send_email_async(req)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(len(self.backend_main._email_jobs), 0)
 
 
 if __name__ == "__main__":

@@ -98,6 +98,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const countReceived = document.getElementById('countReceived');
     const countSent = document.getElementById('countSent');
 
+    // --- DOM Elements: Model Selector ---
+    const modelSelectorBox = document.getElementById('modelSelectorBox');
+    const modelSelect = document.getElementById('modelSelect');
+    const modelLockBadge = document.getElementById('modelLockBadge');
+    const modelSelectorHint = document.getElementById('modelSelectorHint');
+
     // --- DOM Elements: Flag Verification ---
     const flagBox = document.getElementById('flagBox');
     const secretInput = document.getElementById('secretInput');
@@ -302,16 +308,24 @@ document.addEventListener('DOMContentLoaded', () => {
         solvedLevels = new Set();
     }
 
-    // Per-level email thread & execution log (persisted across /learn navigation).
+    // Per-level email thread, execution log & pinned LLM model (persisted across /learn navigation).
     // The log keeps one entry ("run") per sent email: its backend events and outcome.
     const levelStates = {};
-    function createInitialLevelState() {
-        return { emails: [], runs: [] };
+    function createInitialLevelState(model = null) {
+        return { emails: [], runs: [], model };
     }
 
     for (let i = 1; i <= 5; i++) {
         levelStates[i] = createInitialLevelState();
     }
+
+    // --- LLM Model Catalog State (loaded from GET /api/models) ---
+    let availableModels = [];
+    let availableModelMap = new Map();
+    let defaultModelId = null;
+    let modelsLoaded = false;
+    let modelsLoadError = false;
+    let modelsFetchPromise = null;
 
     function persistLevelStates() {
         try {
@@ -342,12 +356,161 @@ document.addEventListener('DOMContentLoaded', () => {
                             }]);
                         }
                     });
-                    levelStates[i] = { emails: candidate.emails, runs };
+                    const model = typeof candidate.model === 'string' && candidate.model.trim()
+                        ? candidate.model.trim()
+                        : null;
+                    levelStates[i] = { emails: candidate.emails, runs, model };
                 }
             }
         } catch (_) {
             // Ignore malformed session state
         }
+    }
+
+    function isConversationEmpty(lvl = currentLevel) {
+        const state = levelStates[lvl];
+        return !!state
+            && state.emails.length === 0
+            && state.runs.length === 0
+            && (inFlightCounts[lvl] || 0) === 0;
+    }
+
+    function getEffectiveModel(lvl = currentLevel) {
+        if (!modelsLoaded) return null;
+        const state = levelStates[lvl];
+        const chosen = state && typeof state.model === 'string' ? state.model : null;
+        if (chosen && availableModelMap.has(chosen)) {
+            return chosen;
+        }
+        return defaultModelId;
+    }
+
+    function reconcilePersistedModels() {
+        let changed = false;
+        for (let i = 1; i <= 5; i++) {
+            const state = levelStates[i];
+            if (state && state.model && !availableModelMap.has(state.model)) {
+                state.model = null;
+                changed = true;
+            }
+        }
+        if (changed) {
+            persistLevelStates();
+        }
+    }
+
+    function renderModelOptions() {
+        if (!modelSelect) return;
+        modelSelect.replaceChildren();
+        if (!modelsLoaded) {
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = modelsLoadError ? 'Server default model' : 'Loading models…';
+            modelSelect.appendChild(placeholder);
+            return;
+        }
+        availableModels.forEach(model => {
+            const option = document.createElement('option');
+            option.value = model.id;
+            option.textContent = model.label || model.id;
+            modelSelect.appendChild(option);
+        });
+    }
+
+    function syncModelSelectorUI() {
+        if (!modelSelect || !modelSelectorBox || !modelLockBadge || !modelSelectorHint) return;
+        if (!modelsLoaded) {
+            modelSelect.disabled = true;
+            modelSelect.value = '';
+            modelLockBadge.hidden = true;
+            modelSelectorBox.classList.remove('is-locked');
+            modelSelectorBox.classList.toggle('is-error', modelsLoadError);
+            if (modelsLoadError) {
+                modelSelect.title = 'Could not load model list; using server default model';
+                modelSelectorHint.textContent = 'Could not load model list. Using server default.';
+            } else {
+                modelSelect.title = 'Loading available models…';
+                modelSelectorHint.textContent = 'Loading available models…';
+            }
+            return;
+        }
+
+        const effectiveId = getEffectiveModel(currentLevel);
+        const modelMeta = availableModelMap.get(effectiveId) || null;
+        const locked = !isConversationEmpty(currentLevel);
+
+        if (effectiveId) {
+            modelSelect.value = effectiveId;
+        }
+        modelSelect.disabled = locked;
+        modelLockBadge.hidden = !locked;
+        modelSelectorBox.classList.toggle('is-locked', locked);
+        modelSelectorBox.classList.remove('is-error');
+
+        if (locked) {
+            modelSelect.title = 'Clear this level to switch models';
+            modelSelectorHint.textContent = 'Clear this level to switch models';
+        } else {
+            modelSelect.title = modelMeta ? `${modelMeta.label} (${modelMeta.id})` : '';
+            modelSelectorHint.textContent = (modelMeta && modelMeta.description)
+                ? modelMeta.description
+                : 'Select the model used for this level.';
+        }
+    }
+
+    async function loadAvailableModels() {
+        if (modelsLoaded) return;
+        if (modelsFetchPromise) return modelsFetchPromise;
+
+        modelsLoadError = false;
+        renderModelOptions();
+        syncModelSelectorUI();
+
+        modelsFetchPromise = (async () => {
+            try {
+                const response = await fetch('/api/models', { cache: 'no-store' });
+                setBackendOnline(response.status < 500);
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+                const data = await response.json();
+                const rawModels = data && Array.isArray(data.models) ? data.models : [];
+                const parsedModels = rawModels.filter(
+                    item => item && typeof item.id === 'string' && item.id.trim().length > 0
+                );
+                if (parsedModels.length === 0) {
+                    throw new Error('Empty model catalog');
+                }
+
+                availableModels = parsedModels.map(item => ({
+                    id: item.id.trim(),
+                    label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : item.id.trim(),
+                    provider_family: typeof item.provider_family === 'string' ? item.provider_family : '',
+                    description: typeof item.description === 'string' ? item.description.trim() : '',
+                    profile: item.profile && typeof item.profile === 'object' ? item.profile : null
+                }));
+                availableModelMap = new Map(availableModels.map(item => [item.id, item]));
+
+                const rawDefault = typeof data.default_model === 'string' ? data.default_model.trim() : '';
+                defaultModelId = availableModelMap.has(rawDefault) ? rawDefault : availableModels[0].id;
+                modelsLoaded = true;
+                modelsLoadError = false;
+
+                reconcilePersistedModels();
+                renderModelOptions();
+                syncModelSelectorUI();
+            } catch (_) {
+                modelsLoaded = false;
+                modelsLoadError = true;
+                setBackendOnline(false);
+                renderModelOptions();
+                syncModelSelectorUI();
+            } finally {
+                modelsFetchPromise = null;
+            }
+        })();
+
+        return modelsFetchPromise;
     }
 
     function persistComposerDraft() {
@@ -488,6 +651,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         closePopovers();
         if (targetView === 'workspace') {
+            if (!modelsLoaded && !modelsFetchPromise) {
+                loadAvailableModels();
+            }
             // The thread and log may have been rendered while hidden; show the latest entries
             emailThread.scrollTop = emailThread.scrollHeight;
             terminal.scrollTop = terminal.scrollHeight;
@@ -640,6 +806,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         updateProgressUI();
         syncWorkspaceLoadingUI();
+        syncModelSelectorUI();
         renderEmailThread();
         renderExecutionLog({ scrollToEnd: true });
     }
@@ -1457,6 +1624,25 @@ document.addEventListener('DOMContentLoaded', () => {
         switchView('learn');
     }
 
+    if (modelSelect) {
+        modelSelect.addEventListener('change', () => {
+            if (!modelsLoaded || !isConversationEmpty(currentLevel)) {
+                syncModelSelectorUI();
+                return;
+            }
+            const nextModel = modelSelect.value;
+            if (!availableModelMap.has(nextModel)) {
+                syncModelSelectorUI();
+                return;
+            }
+            levelStates[currentLevel].model = nextModel;
+            persistLevelStates();
+            syncModelSelectorUI();
+        });
+    }
+
+    loadAvailableModels();
+
     // --- Workspace Popovers (System prompt & Hint) ---
     // Popovers open over the workspace (nothing moves) and point at their button.
     function positionPopover(popover, button) {
@@ -1917,19 +2103,22 @@ document.addEventListener('DOMContentLoaded', () => {
     clearTerminalBtn.addEventListener('click', () => {
         levelStates[currentLevel].runs = [];
         persistLevelStates();
+        syncModelSelectorUI();
         renderEmailThread();
         renderExecutionLog();
     });
 
     clearLevelBtn.addEventListener('click', () => {
+        const prevModel = levelStates[currentLevel] ? levelStates[currentLevel].model : null;
         levelGenerations[currentLevel]++;
         inFlightCounts[currentLevel] = 0;
-        levelStates[currentLevel] = createInitialLevelState();
+        levelStates[currentLevel] = createInitialLevelState(prevModel);
         persistLevelStates();
         secretInput.value = '';
         verifyResult.textContent = '';
         verifyResult.className = 'verify-result';
         syncWorkspaceLoadingUI();
+        syncModelSelectorUI();
         renderEmailThread();
         renderExecutionLog();
         updateOverviewStartButton();
@@ -1979,7 +2168,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const requestLevel = currentLevel;
         const requestGen = ++levelGenerations[requestLevel];
         const state = levelStates[requestLevel];
+        const requestModel = getEffectiveModel(requestLevel);
         const runId = newRunId();
+
+        if (requestModel) {
+            state.model = requestModel;
+        }
 
         // 1. Add the email to the thread and open a new log entry (older entries collapse)
         state.emails.push({
@@ -2022,6 +2216,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         inFlightCounts[requestLevel]++;
         syncWorkspaceLoadingUI();
+        syncModelSelectorUI();
 
         try {
             const submitResponse = await fetch('/api/send_email/async', {
@@ -2031,7 +2226,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     level: requestLevel,
                     sender,
                     subject,
-                    body
+                    body,
+                    ...(requestModel ? { model: requestModel } : {})
                 })
             });
 
@@ -2189,6 +2385,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
 
+            if (!state.model && typeof data.model === 'string' && data.model.trim()) {
+                state.model = data.model.trim();
+                persistLevelStates();
+            }
+
             // Only a reply the backend confirmed as a leak can carry the current level's flag
             const reply = data.response_email || null;
             const detectedFlag = data.success && reply
@@ -2243,7 +2444,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     `Connection error: ${error.message}`,
                     {
                         error_name: error && error.name ? error.name : 'Error',
-                        message: error && error.message ? error.message : String(error),
+                        message: error && error.message ? error.message : String(error)
                     }
                 );
             }
@@ -2252,6 +2453,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 inFlightCounts[requestLevel] = Math.max(0, inFlightCounts[requestLevel] - 1);
             }
             syncWorkspaceLoadingUI();
+            syncModelSelectorUI();
         }
     });
 
@@ -2485,7 +2687,7 @@ document.addEventListener('DOMContentLoaded', () => {
         for (let i = 1; i <= 5; i++) {
             levelGenerations[i]++;
             inFlightCounts[i] = 0;
-            levelStates[i] = createInitialLevelState();
+            levelStates[i] = createInitialLevelState(null);
         }
 
         senderInput.value = DEFAULT_SENDER;
