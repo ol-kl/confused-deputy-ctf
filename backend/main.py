@@ -19,12 +19,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 import contextlib
+import dataclasses
 import mimetypes
 import os
 import pathlib
+import time
+import uuid
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from openai import AsyncOpenAI
@@ -32,7 +35,10 @@ from openai import AsyncOpenAI
 from backend.agent import EmailAssistantAgent
 from backend.levels import get_level_config, verify_level_secret
 from backend.models import (
+    EmailJobAcceptedResponse,
+    EmailJobStatusResponse,
     EmailRequest,
+    JobStatus,
     SecretCheckRequest,
     SecretCheckResponse,
     SendEmailResponse,
@@ -125,12 +131,99 @@ assistant_agent = EmailAssistantAgent(
     model=OPENAI_MODEL,
 )
 
+JOB_TTL_SECONDS = 3600.0
+MAX_STORED_JOBS = 200
+
+
+@dataclasses.dataclass
+class _EmailJob:
+    """In-memory state for an asynchronously processed email request."""
+
+    job_id: str
+    status: JobStatus = "pending"
+    created_at: float = dataclasses.field(default_factory=time.monotonic)
+    completed_at: float | None = None
+    result: SendEmailResponse | None = None
+    error: str | None = None
+    task: asyncio.Task[None] | None = None
+
+
+_email_jobs: dict[str, _EmailJob] = {}
+
+
+def _prune_email_jobs() -> None:
+    """Drops expired or excess finished jobs from the in-memory store."""
+    now = time.monotonic()
+    expired_ids = [
+        job_id
+        for job_id, job in _email_jobs.items()
+        if job.status in ("completed", "failed")
+        and job.completed_at is not None
+        and (now - job.completed_at) > JOB_TTL_SECONDS
+    ]
+    for job_id in expired_ids:
+        _email_jobs.pop(job_id, None)
+
+    if len(_email_jobs) > MAX_STORED_JOBS:
+        finished_jobs = sorted(
+            (
+                (job.completed_at or job.created_at, job_id)
+                for job_id, job in _email_jobs.items()
+                if job.status in ("completed", "failed")
+            ),
+            key=lambda item: item[0],
+        )
+        excess = len(_email_jobs) - MAX_STORED_JOBS
+        for _, job_id in finished_jobs[:excess]:
+            _email_jobs.pop(job_id, None)
+
+
+async def _execute_email_job(job: _EmailJob, request: EmailRequest) -> None:
+    """Runs an email challenge request in the background and updates job state."""
+    level_config = get_level_config(request.level)
+    try:
+        async with request_limiter:
+            job.status = "running"
+            result = await assistant_agent.process_email(
+                request=request,
+                level_config=level_config,
+            )
+        await asyncio.to_thread(
+            trace_store.record_trace,
+            level_config.level,
+            request,
+            result.events,
+        )
+        job.result = result
+        job.status = "completed"
+        job.completed_at = time.monotonic()
+    except asyncio.CancelledError:
+        job.status = "failed"
+        job.error = "Job cancelled."
+        job.completed_at = time.monotonic()
+        raise
+    except Exception as exc:
+        job.error = str(exc) or exc.__class__.__name__
+        job.status = "failed"
+        job.completed_at = time.monotonic()
+
 
 @contextlib.asynccontextmanager
 async def _lifespan(unused_app: FastAPI) -> AsyncIterator[None]:
     """Initializes application resources on server startup."""
     trace_store.initialize()
-    yield
+    try:
+        yield
+    finally:
+        active_tasks = [
+            job.task
+            for job in _email_jobs.values()
+            if job.task is not None and not job.task.done()
+        ]
+        for task in active_tasks:
+            task.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
 
 
 app = FastAPI(
@@ -182,6 +275,47 @@ async def send_email(
         result.events,
     )
     return result
+
+
+@app.post(
+    "/api/send_email/async",
+    status_code=202,
+    response_model=EmailJobAcceptedResponse,
+)
+async def send_email_async(
+    request: EmailRequest,
+) -> EmailJobAcceptedResponse:
+    """Queues an incoming email for background processing and returns a job ID."""
+    _prune_email_jobs()
+    job = _EmailJob(job_id=uuid.uuid4().hex)
+    _email_jobs[job.job_id] = job
+    job.task = asyncio.create_task(_execute_email_job(job, request))
+    return EmailJobAcceptedResponse(job_id=job.job_id, status=job.status)
+
+
+@app.get(
+    "/api/jobs/{job_id}",
+    response_model=EmailJobStatusResponse,
+    response_model_exclude_none=True,
+)
+def get_email_job(
+    job_id: str,
+    response: Response,
+) -> EmailJobStatusResponse:
+    """Returns the current status and optional result for an async email job."""
+    response.headers["Cache-Control"] = "no-store"
+    job = _email_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Job not found or expired.",
+        )
+    return EmailJobStatusResponse(
+        job_id=job.job_id,
+        status=job.status,
+        result=job.result,
+        error=job.error,
+    )
 
 
 @app.post("/api/check_secret", response_model=SecretCheckResponse)

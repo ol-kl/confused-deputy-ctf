@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -137,3 +137,22 @@ class SecretCheckResponse(BaseModel):
     """Response payload indicating whether a submitted flag is valid."""
 
     success: bool
+
+
+JobStatus = Literal["pending", "running", "completed", "failed"]
+
+
+class EmailJobAcceptedResponse(BaseModel):
+    """Response returned immediately when an email run is queued."""
+
+    job_id: str
+    status: JobStatus
+
+
+class EmailJobStatusResponse(BaseModel):
+    """Polling response for an asynchronous email processing job."""
+
+    job_id: str
+    status: JobStatus
+    result: SendEmailResponse | None = None
+    error: str | None = None

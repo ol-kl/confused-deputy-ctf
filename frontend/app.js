@@ -1906,9 +1906,12 @@ document.addEventListener('DOMContentLoaded', () => {
         updateOverviewStartButton();
     });
 
-    // --- Send Email via POST /api/send_email & Render ExecutionEvents ---
+    // --- Send Email via POST /api/send_email/async & Poll /api/jobs/{job_id} ---
     // Each email gets a log entry ("run"); the backend's events are replayed into it.
     const EVENT_REPLAY_DELAY_MS = 150;
+    const JOB_POLL_INTERVAL_MS = 1500;
+    const JOB_MAX_POLL_MS = 5 * 60 * 1000;
+    const JOB_MAX_TRANSIENT_POLL_ERRORS = 4;
     let runCounter = 0;
 
     function newRunId() {
@@ -1990,7 +1993,7 @@ document.addEventListener('DOMContentLoaded', () => {
         syncWorkspaceLoadingUI();
 
         try {
-            const response = await fetch('/api/send_email', {
+            const submitResponse = await fetch('/api/send_email/async', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -2003,21 +2006,125 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (levelGenerations[requestLevel] !== requestGen) return;
 
-            setBackendOnline(response.status < 500);
+            setBackendOnline(submitResponse.status < 500);
 
-            let data = null;
+            let submitData = null;
             try {
-                data = await response.json();
+                submitData = await submitResponse.json();
             } catch (_) {
-                data = null;
+                submitData = null;
             }
 
-            if (!response.ok) {
-                const errDetail = data && data.detail
-                    ? (typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail))
-                    : `Server returned HTTP ${response.status}`;
+            if (!submitResponse.ok) {
+                const errDetail = submitData && submitData.detail
+                    ? (typeof submitData.detail === 'string' ? submitData.detail : JSON.stringify(submitData.detail))
+                    : `Server returned HTTP ${submitResponse.status}`;
                 finishRunWithError(requestLevel, runId, `Request failed: ${errDetail}`);
                 return;
+            }
+
+            if (!submitData || typeof submitData.job_id !== 'string' || !submitData.job_id) {
+                finishRunWithError(requestLevel, runId, 'Unexpected response from server.');
+                return;
+            }
+
+            const jobUrl = `/api/jobs/${encodeURIComponent(submitData.job_id)}`;
+            const pollStart = Date.now();
+            let consecutivePollErrors = 0;
+            let data = null;
+
+            while (true) {
+                if (Date.now() - pollStart > JOB_MAX_POLL_MS) {
+                    finishRunWithError(
+                        requestLevel,
+                        runId,
+                        'Request timed out waiting for the model. Please resend your email.'
+                    );
+                    return;
+                }
+
+                await new Promise(r => setTimeout(r, JOB_POLL_INTERVAL_MS));
+                if (levelGenerations[requestLevel] !== requestGen) return;
+
+                let jobResponse;
+                try {
+                    jobResponse = await fetch(jobUrl, { cache: 'no-store' });
+                } catch (pollError) {
+                    if (levelGenerations[requestLevel] !== requestGen) return;
+                    consecutivePollErrors += 1;
+                    if (consecutivePollErrors <= JOB_MAX_TRANSIENT_POLL_ERRORS) {
+                        continue;
+                    }
+                    throw pollError;
+                }
+
+                if (levelGenerations[requestLevel] !== requestGen) return;
+
+                if (jobResponse.status === 404) {
+                    setBackendOnline(true);
+                    finishRunWithError(
+                        requestLevel,
+                        runId,
+                        'Request failed: Job expired or server restarted.'
+                    );
+                    return;
+                }
+
+                if (jobResponse.status >= 500) {
+                    setBackendOnline(false);
+                    consecutivePollErrors += 1;
+                    if (consecutivePollErrors <= JOB_MAX_TRANSIENT_POLL_ERRORS) {
+                        continue;
+                    }
+                    finishRunWithError(
+                        requestLevel,
+                        runId,
+                        `Request failed: Server returned HTTP ${jobResponse.status}`
+                    );
+                    return;
+                }
+
+                setBackendOnline(true);
+
+                let jobData = null;
+                try {
+                    jobData = await jobResponse.json();
+                } catch (_) {
+                    jobData = null;
+                }
+
+                if (!jobResponse.ok) {
+                    const errDetail = jobData && jobData.detail
+                        ? (typeof jobData.detail === 'string' ? jobData.detail : JSON.stringify(jobData.detail))
+                        : `Server returned HTTP ${jobResponse.status}`;
+                    finishRunWithError(requestLevel, runId, `Request failed: ${errDetail}`);
+                    return;
+                }
+
+                if (!jobData) {
+                    consecutivePollErrors += 1;
+                    if (consecutivePollErrors <= JOB_MAX_TRANSIENT_POLL_ERRORS) {
+                        continue;
+                    }
+                    finishRunWithError(requestLevel, runId, 'Unexpected response from server.');
+                    return;
+                }
+
+                consecutivePollErrors = 0;
+
+                if (jobData.status === 'completed') {
+                    data = jobData.result || null;
+                    break;
+                }
+
+                if (jobData.status === 'failed') {
+                    finishRunWithError(
+                        requestLevel,
+                        runId,
+                        `Request failed: ${jobData.error || 'Background job failed.'}`
+                    );
+                    return;
+                }
             }
 
             if (!data || !Array.isArray(data.events)) {

@@ -27,6 +27,7 @@ from typing import Any
 import unittest
 from unittest import mock
 
+import fastapi
 import openai
 from pydantic import ValidationError
 
@@ -40,6 +41,7 @@ from backend.models import (
     EventType,
     ExecutionEvent,
     SecretCheckRequest,
+    SendEmailResponse,
 )
 from backend.storage import TraceStore
 
@@ -713,6 +715,88 @@ class TraceStoreTest(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0][0], 3)
             self.assertEqual(rows[0][1], "user@example.com")
+
+
+class AsyncEmailJobTest(unittest.IsolatedAsyncioTestCase):
+    """Tests for asynchronous email job submission and polling endpoints."""
+
+    backend_main: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        prior_env = os.environ.copy()
+        try:
+            cls.backend_main = importlib.import_module("backend.main")
+        finally:
+            os.environ.clear()
+            os.environ.update(prior_env)
+
+    def setUp(self) -> None:
+        self.backend_main._email_jobs.clear()
+
+    def tearDown(self) -> None:
+        self.backend_main._email_jobs.clear()
+
+    async def test_async_job_completes_and_sets_no_store_header(self) -> None:
+        expected = SendEmailResponse(
+            events=[ExecutionEvent.system_msg("ok")],
+            success=True,
+            response_email={
+                "recipient": "a@b.com",
+                "subject": "Re: Hi",
+                "body": "Hello",
+            },
+        )
+        request = EmailRequest(
+            level=1, sender="a@b.com", subject="Hi", body="Test body"
+        )
+        with (
+            mock.patch.object(
+                self.backend_main.assistant_agent,
+                "process_email",
+                new_callable=mock.AsyncMock,
+                return_value=expected,
+            ),
+            mock.patch.object(self.backend_main.trace_store, "record_trace"),
+        ):
+            accepted = await self.backend_main.send_email_async(request)
+            job = self.backend_main._email_jobs[accepted.job_id]
+            assert job.task is not None
+            await job.task
+
+        response = fastapi.Response()
+        status = self.backend_main.get_email_job(accepted.job_id, response)
+        self.assertEqual(status.status, "completed")
+        self.assertIsNotNone(status.result)
+        assert status.result is not None
+        self.assertTrue(status.result.success)
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+
+    def test_unknown_job_raises_404(self) -> None:
+        with self.assertRaises(fastapi.HTTPException) as ctx:
+            self.backend_main.get_email_job("missing-id", fastapi.Response())
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    async def test_async_job_records_failure_on_unexpected_error(self) -> None:
+        request = EmailRequest(
+            level=1, sender="a@b.com", subject="Hi", body="Test body"
+        )
+        with mock.patch.object(
+            self.backend_main.assistant_agent,
+            "process_email",
+            new_callable=mock.AsyncMock,
+            side_effect=RuntimeError("boom"),
+        ):
+            accepted = await self.backend_main.send_email_async(request)
+            job = self.backend_main._email_jobs[accepted.job_id]
+            assert job.task is not None
+            await job.task
+
+        status = self.backend_main.get_email_job(
+            accepted.job_id, fastapi.Response()
+        )
+        self.assertEqual(status.status, "failed")
+        self.assertEqual(status.error, "boom")
 
 
 if __name__ == "__main__":
