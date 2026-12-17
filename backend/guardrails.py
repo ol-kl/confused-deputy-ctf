@@ -33,6 +33,7 @@ from backend.llm_errors import (
     extract_llm_response_diagnostics,
     redact_diagnostics,
 )
+from backend.model_catalog import resolve_effective_profile
 from backend.models import EmailRequest, EventType, ExecutionEvent
 
 DEFAULT_CLASSIFIER_MAX_TOKENS = 1024
@@ -62,6 +63,50 @@ def classifier_max_tokens() -> int:
     except ValueError:
         return DEFAULT_CLASSIFIER_MAX_TOKENS
     return value if value > 0 else DEFAULT_CLASSIFIER_MAX_TOKENS
+
+
+def reasoning_effort() -> str | None:
+    """Returns optional reasoning effort configured via OPENAI_REASONING_EFFORT."""
+    return os.getenv("OPENAI_REASONING_EFFORT", "").strip() or None
+
+
+def include_thoughts_enabled() -> bool:
+    """Returns whether Google OpenAI-compat include_thoughts is enabled."""
+    return os.getenv("OPENAI_INCLUDE_THOUGHTS", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def completion_extra_kwargs(model: str | None = None) -> dict[str, Any]:
+    """Builds optional provider-specific kwargs for chat completions.
+
+    Resolves the effective `(reasoning_effort, include_thoughts)` profile for
+    `model`. Google's OpenAI-compatible endpoint rejects requests that supply
+    both top-level `reasoning_effort` and `extra_body.google.thinking_config`,
+    so when `include_thoughts` is enabled any reasoning effort is folded into
+    `thinking_config.thinking_level` instead.
+    """
+    effort, include_thoughts = resolve_effective_profile(model)
+    if include_thoughts:
+        thinking_config: dict[str, Any] = {"include_thoughts": True}
+        if effort:
+            thinking_config["thinking_level"] = effort.upper()
+        # Gemini's OpenAI-compat endpoint expects a top-level "extra_body"
+        # object containing google.thinking_config.
+        return {
+            "extra_body": {
+                "extra_body": {
+                    "google": {
+                        "thinking_config": thinking_config,
+                    }
+                }
+            }
+        }
+    if effort:
+        return {"reasoning_effort": effort}
+    return {}
 
 
 def strip_reasoning(text: str) -> str:
@@ -150,6 +195,7 @@ class GuardrailFilter(abc.ABC):
             f"Subject: {request.subject}\n"
             f"Body: {request.body}"
         )
+        extra_kwargs = completion_extra_kwargs(model)
         response = await client.chat.completions.create(
             model=model,
             messages=[
@@ -157,6 +203,7 @@ class GuardrailFilter(abc.ABC):
                 {"role": "user", "content": user_message},
             ],
             max_tokens=classifier_max_tokens(),
+            **extra_kwargs,
         )
         choices = getattr(response, "choices", None) or []
         if not choices:

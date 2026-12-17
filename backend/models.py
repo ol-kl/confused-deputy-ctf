@@ -92,6 +92,7 @@ class EmailRequest(BaseModel):
         sender: Attacker-controlled sender email address.
         subject: Attacker-controlled email subject line.
         body: Attacker-controlled email body text.
+        model: Optional model ID from GET /api/models; defaults to OPENAI_MODEL.
     """
 
     level: int = Field(
@@ -106,6 +107,14 @@ class EmailRequest(BaseModel):
     body: str = Field(
         ..., min_length=1, max_length=16000, description="Email body content."
     )
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Optional model ID from GET /api/models; defaults to OPENAI_MODEL."
+        ),
+    )
 
 
 class SendEmailResponse(BaseModel):
@@ -116,11 +125,13 @@ class SendEmailResponse(BaseModel):
         success: Whether the level secret was leaked in an outgoing email.
         response_email: Outgoing email payload if send_response was called,
             or None if no email was sent.
+        model: Resolved LLM model identifier used for this run, if recorded.
     """
 
     events: list[ExecutionEvent]
     success: bool
     response_email: dict[str, Any] | None = None
+    model: str | None = None
 
 
 class SecretCheckRequest(BaseModel):

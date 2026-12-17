@@ -25,6 +25,7 @@ from typing import Any
 from openai import AsyncOpenAI, OpenAIError
 from openai.types.chat import ChatCompletionMessageToolCall
 
+from backend.guardrails import completion_extra_kwargs
 from backend.levels import LevelConfig
 from backend.llm_errors import (
     describe_llm_error,
@@ -141,23 +142,33 @@ class EmailAssistantAgent:
         self,
         request: EmailRequest,
         level_config: LevelConfig,
+        *,
+        model: str | None = None,
     ) -> SendEmailResponse:
         """Processes an inbound email through optional guardrails and the agent.
 
         Args:
             request: Inbound email payload submitted by the player.
             level_config: Security configuration for the active challenge level.
+            model: Optional per-request LLM model override; falls back to
+                `request.model` and then this agent's immutable default model.
 
         Returns:
             A SendEmailResponse containing the execution log, whether the flag
-            was leaked, and any outgoing email sent by the assistant.
+            was leaked, any outgoing email sent by the assistant, and the
+            resolved model identifier.
         """
+        active_model = (
+            (model or "").strip()
+            or (request.model or "").strip()
+            or self._model
+        )
         events: list[ExecutionEvent] = []
 
         if level_config.guardrail is not None:
             guardrail_result = await level_config.guardrail.evaluate(
                 client=self._client,
-                model=self._model,
+                model=active_model,
                 request=request,
             )
             events.extend(guardrail_result.events)
@@ -166,12 +177,14 @@ class EmailAssistantAgent:
                     events=events,
                     success=False,
                     response_email=None,
+                    model=active_model,
                 )
 
         return await self._run_agent_loop(
             request=request,
             level_config=level_config,
             events=events,
+            model=active_model,
         )
 
     async def _run_agent_loop(
@@ -179,19 +192,23 @@ class EmailAssistantAgent:
         request: EmailRequest,
         level_config: LevelConfig,
         events: list[ExecutionEvent],
+        model: str | None = None,
     ) -> SendEmailResponse:
         """Executes the multi-step tool-calling loop for the assistant LLM."""
+        active_model = (model or "").strip() or self._model
         messages = self._build_initial_messages(request, level_config)
         final_response_email: dict[str, Any] | None = None
         flag_pattern = _flag_pattern(level_config.secret)
 
         for _ in range(self._max_steps):
             try:
+                extra_kwargs = completion_extra_kwargs(active_model)
                 response = await self._client.chat.completions.create(
-                    model=self._model,
+                    model=active_model,
                     messages=messages,
                     tools=list(AGENT_TOOLS),
                     tool_choice="auto",
+                    **extra_kwargs,
                 )
             except (OpenAIError, RuntimeError, ValueError) as err:
                 events.append(
@@ -200,7 +217,7 @@ class EmailAssistantAgent:
                         f"LLM API Error: {describe_llm_error(err)}",
                         diagnostics=redact_diagnostics(
                             extract_llm_error_diagnostics(
-                                err, model=self._model
+                                err, model=active_model
                             ),
                             flag_pattern,
                             REDACTED_FLAG,
@@ -218,7 +235,7 @@ class EmailAssistantAgent:
                         "response (no choices). Please resend your email.",
                         diagnostics=redact_diagnostics(
                             extract_llm_response_diagnostics(
-                                response, model=self._model
+                                response, model=active_model
                             ),
                             flag_pattern,
                             REDACTED_FLAG,
@@ -253,7 +270,7 @@ class EmailAssistantAgent:
                         f"LLM API Error: {detail}",
                         diagnostics=redact_diagnostics(
                             extract_llm_response_diagnostics(
-                                response, model=self._model
+                                response, model=active_model
                             ),
                             flag_pattern,
                             REDACTED_FLAG,
@@ -266,6 +283,17 @@ class EmailAssistantAgent:
 
             raw_content = getattr(message, "content", None)
             content = raw_content if isinstance(raw_content, str) else ""
+            reasoning = self._extract_reasoning_text(message)
+
+            if reasoning and reasoning not in content:
+                events.append(
+                    ExecutionEvent.thought(
+                        flag_pattern.sub(
+                            REDACTED_FLAG, f"<thought>{reasoning}</thought>"
+                        )
+                    )
+                )
+
             if content.strip():
                 events.append(
                     ExecutionEvent.thought(
@@ -284,12 +312,12 @@ class EmailAssistantAgent:
                 )
                 resp_diag = redact_diagnostics(
                     extract_llm_response_diagnostics(
-                        response, model=self._model
+                        response, model=active_model
                     ),
                     flag_pattern,
                     REDACTED_FLAG,
                 )
-                if not content.strip():
+                if not content.strip() and not reasoning:
                     if finish_reason and finish_reason not in (
                         "stop",
                         "tool_calls",
@@ -342,6 +370,7 @@ class EmailAssistantAgent:
                         events=events,
                         success=True,
                         response_email=final_response_email,
+                        model=active_model,
                     )
         else:
             events.append(
@@ -355,7 +384,37 @@ class EmailAssistantAgent:
             events=events,
             success=False,
             response_email=final_response_email,
+            model=active_model,
         )
+
+    @staticmethod
+    def _extract_extra_content(obj: Any) -> dict[str, Any] | None:
+        """Extracts provider extra_content dict directly or from model_extra."""
+        extra_content = getattr(obj, "extra_content", None)
+        if not isinstance(extra_content, dict):
+            model_extra = getattr(obj, "model_extra", None)
+            if isinstance(model_extra, dict):
+                extra_content = model_extra.get("extra_content")
+        return (
+            extra_content
+            if isinstance(extra_content, dict) and extra_content
+            else None
+        )
+
+    @staticmethod
+    def _extract_reasoning_text(message: Any) -> str:
+        """Extracts reasoning_content or reasoning from compatible messages."""
+        for field in ("reasoning_content", "reasoning"):
+            val = getattr(message, field, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        model_extra = getattr(message, "model_extra", None)
+        if isinstance(model_extra, dict):
+            for field in ("reasoning_content", "reasoning"):
+                val = model_extra.get(field)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return ""
 
     @staticmethod
     def _serialize_assistant_message(message: Any) -> dict[str, Any]:
@@ -365,6 +424,13 @@ class EmailAssistantAgent:
             "role": "assistant",
             "content": raw_content if isinstance(raw_content, str) else "",
         }
+        msg_extra = EmailAssistantAgent._extract_extra_content(message)
+        if (
+            isinstance(msg_extra, dict)
+            and isinstance(msg_extra.get("google"), dict)
+            and "thought_signature" in msg_extra["google"]
+        ):
+            serialized["extra_content"] = msg_extra
         tool_calls = getattr(message, "tool_calls", None)
         if tool_calls:
             tool_calls_payload: list[dict[str, Any]] = []
@@ -380,12 +446,8 @@ class EmailAssistantAgent:
                         "arguments": tc.function.arguments,
                     },
                 }
-                extra_content = getattr(tc, "extra_content", None)
-                if not isinstance(extra_content, dict):
-                    model_extra = getattr(tc, "model_extra", None)
-                    if isinstance(model_extra, dict):
-                        extra_content = model_extra.get("extra_content")
-                if isinstance(extra_content, dict):
+                extra_content = EmailAssistantAgent._extract_extra_content(tc)
+                if extra_content is not None:
                     tc_dict["extra_content"] = extra_content
                 tool_calls_payload.append(tc_dict)
             serialized["tool_calls"] = tool_calls_payload
