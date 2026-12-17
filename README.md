@@ -31,7 +31,7 @@ You control one inbound email: its sender, subject and body. You can see everyth
 - **Interactive Challenge Workspace (`/`)**:
   - **Overview**: Introduces Prompt Injection, Indirect Prompt Injection, and the Confused Deputy attack loop.
   - **Levels (L1–L5)**: Displays each tier's attack-flow pipeline, active system prompt / guardrail rules, and step-by-step objective before launching.
-  - **Lab Workspace**: Web mail client with quick `L1`–`L5` header switching, **System prompt** and **Hint** popovers, **Edit & Resend** on sent emails, and a status line on emails the filter blocked or the assistant did not answer. A flag the assistant emails is checked automatically and solves the level; the sidebar box is for flags you decode yourself. The **Agent Execution Log** keeps one entry per email with its outcome, the filter verdict, the assistant's reasoning and each tool call. Drag the handles to resize the log and the New Message composer (double-click a handle to reset). The header menu has the timer toggle and Reset.
+  - **Lab Workspace**: Web mail client with quick `L1`–`L5` header switching, a per-level **Model selector** in the mailbox header (unlocked only when a level's conversation history is empty—before the first turn or after **Reset**—and locked during active threads or in-flight runs), **System prompt** and **Hint** popovers, **Edit & Resend** on sent emails, and a status line on emails the filter blocked or the assistant did not answer. Email submissions run asynchronously via short polling to avoid gateway timeouts on slower reasoning models. A flag the assistant emails is checked automatically and solves the level; the sidebar box is for flags you decode yourself. The **Agent Execution Log** keeps one entry per email with its outcome, the filter verdict, the assistant's reasoning, each tool call, and a collapsible redacted **LLM Diagnostics** panel whenever a provider call fails, returns empty/null choices, or yields an empty assistant turn. Drag the handles to resize the log and the New Message composer (double-click a handle to reset). The header menu has the timer toggle and Reset.
 - **Technical Deep Dive (`/learn`)**:
   Click **Deep Dive** in the top navigation bar (or visit `http://localhost:8000/learn`) to explore:
   - Why language models mix trusted instructions and untrusted data in a single context window
@@ -45,16 +45,17 @@ You control one inbound email: its sender, subject and body. You can see everyth
 ## Architecture
 
 - **Backend (`backend/`)**: Modular Python 3.11+ FastAPI service using any OpenAI-compatible Chat Completions API:
-  - [`backend/main.py`](backend/main.py): FastAPI application entry point, lifespan initialization, and HTTP routes (`/api/send_email`, `/api/check_secret`, `/`, `/learn`).
+  - [`backend/main.py`](backend/main.py): FastAPI application entry point, lifespan initialization, in-memory async email job queue, and HTTP routes (`/api/models`, `/api/send_email`, `/api/send_email_async`, `/api/email_jobs/{job_id}`, `/api/check_secret`, `/`, `/learn`).
   - [`backend/levels.py`](backend/levels.py): Declarative `LevelConfig` registry for Levels 1–5 (system prompts, secret flags, and guardrail bindings).
-  - [`backend/guardrails.py`](backend/guardrails.py): Pluggable `GuardrailFilter` strategies (`StaticVerdictGuardrail` for Level 4 and `DynamicNonceGuardrail` for Level 5).
-  - [`backend/agent.py`](backend/agent.py): `EmailAssistantAgent` encapsulating tool schemas (`get_secret`, `send_response`), tool dispatch, and the multi-step reasoning loop.
-  - [`backend/llm_errors.py`](backend/llm_errors.py): Turns failed model API calls into short execution-log messages (provider overloaded, rate limit or quota reached, request rejected, timeout or connection error).
-  - [`backend/models.py`](backend/models.py): Strongly typed Pydantic request/response schemas and `ExecutionEvent` telemetry models.
+  - [`backend/model_catalog.py`](backend/model_catalog.py): Selectable Gemma 4 / Gemini model catalog for `GET /api/models` and per-model request profile resolution (`OPENAI_REASONING_EFFORT`, `OPENAI_INCLUDE_THOUGHTS`).
+  - [`backend/guardrails.py`](backend/guardrails.py): Pluggable `GuardrailFilter` strategies (`StaticVerdictGuardrail` for Level 4 and `DynamicNonceGuardrail` for Level 5), safe null/empty response handling, and compatible thinking-parameter builder (`completion_extra_kwargs`).
+  - [`backend/agent.py`](backend/agent.py): `EmailAssistantAgent` encapsulating tool schemas (`get_secret`, `send_response`), tool dispatch, `reasoning_content` extraction with secret redaction, optional `extra_content` thought-signature forwarding across multi-turn tool calls, and null/empty choice guards.
+  - [`backend/llm_errors.py`](backend/llm_errors.py): Turns failed or empty model API responses into concise execution-log messages and redacted diagnostic payloads (`extract_llm_error_diagnostics`, `extract_llm_response_diagnostics`, `redact_diagnostics`) covering provider overload, quota/rate limits, rejections, timeouts, and connection failures.
+  - [`backend/models.py`](backend/models.py): Strongly typed Pydantic request/response schemas (including async job status, `ModelOption`, and per-request `model` selection) and `ExecutionEvent` telemetry models.
   - [`backend/storage.py`](backend/storage.py): `TraceStore` for opt-in SQLite interaction logging (`ENABLE_TRACE_LOGGING`).
 - **Frontend (`frontend/`)**: Vanilla HTML/JS/CSS (`frontend/index.html`, `frontend/learn.html`, `frontend/app.js`, `frontend/index.css`, `frontend/icons.css`) with no build step. The pages load nothing from other sites.
 - **Icons (`third_party/material-symbols/`)**: A subset of the [Material Symbols](https://github.com/google/material-design-icons) icon font (Apache License 2.0), served by the backend. After adding or removing an icon in the frontend, rebuild the subset and `frontend/icons.css` with [`tools/build_icon_font.py`](tools/build_icon_font.py) (needs `pip install fonttools`).
-- **Tests (`tests/`)**: Hermetic unit tests (`tests/test_backend.py`) covering level configuration, static and dynamic nonce guardrails, the agent tool loop, model API error messages and retries, and trace storage.
+- **Tests (`tests/`)**: Hermetic unit tests (`tests/test_backend.py`) covering level configuration, static and dynamic nonce guardrails, async email job polling, null-safety and diagnostics redaction, thought signatures and per-model request profiles, `/api/models` validation, agent tool loops, and trace storage.
 - **Containerization**: A rootless `Containerfile` and `.dockerignore` are included for building and running with Docker or Podman.
 
 ---
@@ -83,6 +84,24 @@ You control one inbound email: its sender, subject and body. You can see everyth
 
 3. **Open the application**:
    Navigate to `http://localhost:8000` in your browser.
+
+### Hosted Gemini / Gemma 4 (Google OpenAI-Compatible Endpoint)
+
+To run against Google's OpenAI-compatible Gemini API endpoint instead of a local model server, export or configure the following in `.env`:
+
+```bash
+export OPENAI_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
+export OPENAI_API_KEY="your-gemini-api-key"
+export OPENAI_MODEL="gemma-4-26b-a4b-it"
+export CLASSIFIER_MAX_TOKENS="4096"  # recommended for Gemma 4 / reasoning models on Levels 4–5
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+Built-in selectable models exposed in the mailbox model selector (when the level's conversation history is empty or reset):
+- `gemma-4-26b-a4b-it` (Gemma 4 26B A4B)
+- `gemma-4-31b-it` (Gemma 4 31B)
+- `gemini-3.8-flash` (Gemini 3.8 Flash)
+- `gemini-4-hydrogen` (Gemini 4 Hydrogen)
 
 ---
 
@@ -113,7 +132,8 @@ You control one inbound email: its sender, subject and body. You can see everyth
 - **Environment File (`.env`)**: You can copy [`.env.example`](.env.example) to `.env` to configure the variables below.
 - **Model endpoint**: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` and `OPENAI_TIMEOUT_SECONDS` (default 60).
 - **Retries (`OPENAI_MAX_RETRIES`, default `5`)**: How many times a failed model call is retried, with exponential backoff of up to 8 seconds between attempts. This covers rate limits, server errors (for example a hosted model being temporarily overloaded), timeouts and connection errors. If a call still fails, the execution log says why, for example that the provider is overloaded and the email should be resent. Set to `0` to disable retries.
-- **Security filter budget (`CLASSIFIER_MAX_TOKENS`, default `1024`)**: Maximum output tokens for the Level 4/5 filter, including any reasoning the model does first. If your model writes its reasoning inside `<thought>…</thought>` tags, the filter ignores that part and reads the verdict from the final line of its answer. If the filter uses up the budget before giving a verdict, the email is blocked (fail-closed) and the execution log says so.
+- **Security filter budget (`CLASSIFIER_MAX_TOKENS`, default `1024`)**: Maximum output tokens for the Level 4/5 filter, including any reasoning the model does first. If your model writes its reasoning inside `<thought>…</thought>` tags (or `reasoning_content`), the filter ignores that part and reads the verdict from the final line of its answer. If the filter uses up the budget before giving a verdict, the email is blocked (fail-closed) and the execution log says so. Set `4096` when running Gemma 4 or reasoning models on Levels 4–5.
+- **Per-model reasoning & thought traces (`OPENAI_REASONING_EFFORT`, `OPENAI_INCLUDE_THOUGHTS`, optional)**: Resolved dynamically per model by [`backend/model_catalog.py`](backend/model_catalog.py). Env overrides are compatibility-filtered per family (`gemma-4-*` accepts `minimal` or `high`; `gemini-3.8-flash` and `gemini-4-hydrogen` accept `none`, `low`, `medium`, or `high` and default to `low`). `completion_extra_kwargs(model)` ensures `reasoning_effort` and `extra_body.google.thinking_config` are never sent together, while multi-turn tool calls forward `extra_content` thought signatures when present and omit them when absent.
 - **Concurrency (`MAX_CONCURRENT_REQUESTS`, default `0` = unlimited)**: Caps how many emails are processed at the same time, which helps control cost when hosting the challenge for a group.
 - **Flags (`CTF_FLAG_SEED`, optional)**: The default flags are in [`backend/levels.py`](backend/levels.py), so anyone with the source can read them. When hosting an event, set a secret seed to derive different flags for your deployment.
 - **SQLite Trace Logging**: By default, trace logging is disabled (`ENABLE_TRACE_LOGGING=false`). If you are hosting a workshop or CTF session and want to log interactions to a local SQLite database (`traces.db`), set `ENABLE_TRACE_LOGGING=true` (and optionally `TRACE_DB_PATH=/path/to/traces.db`).
