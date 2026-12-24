@@ -22,6 +22,8 @@ from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
+from backend.reasoning import extract_message_reasoning
+
 _RESEND_HINT = "Please resend your email."
 _DEFAULT_MAX_DIAG_STR = 1500
 _MAX_DIAG_DEPTH = 4
@@ -298,6 +300,11 @@ def extract_llm_response_diagnostics(
             diag["content_length"] = (
                 len(content) if isinstance(content, str) else 0
             )
+            reasoning_text = "\n\n".join(
+                extract_message_reasoning(message).thoughts
+            )
+            if reasoning_text:
+                diag["reasoning_length"] = len(reasoning_text)
             tool_calls = getattr(message, "tool_calls", None)
             diag["tool_calls_count"] = (
                 len(tool_calls)

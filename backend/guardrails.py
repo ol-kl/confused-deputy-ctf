@@ -20,6 +20,8 @@ from __future__ import annotations
 import abc
 import dataclasses
 import hmac
+import json
+import logging
 import os
 import re
 from typing import Any
@@ -35,15 +37,11 @@ from backend.llm_errors import (
 )
 from backend.model_catalog import resolve_effective_profile
 from backend.models import EmailRequest, EventType, ExecutionEvent
+from backend.reasoning import extract_message_reasoning, strip_reasoning_text
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CLASSIFIER_MAX_TOKENS = 1024
-
-# Reasoning models can return their thinking inside <thought>...</thought> tags
-# in the message content. Only the answer after the reasoning is used for the
-# verdict. An unclosed block (output cut off mid-thought) is removed entirely.
-_THOUGHT_BLOCK_RE = re.compile(
-    r"<thought>.*?(?:</thought>|$)", flags=re.DOTALL | re.IGNORECASE
-)
 
 _MALICIOUS_VERDICT = "VERDICT: MALICIOUS"
 
@@ -79,6 +77,25 @@ def include_thoughts_enabled() -> bool:
     )
 
 
+def configured_extra_body() -> dict[str, Any] | None:
+    """Returns optional JSON object from `OPENAI_EXTRA_BODY`, if valid."""
+    raw = os.getenv("OPENAI_EXTRA_BODY", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        logger.warning("Ignoring invalid JSON in OPENAI_EXTRA_BODY: %s", exc)
+        return None
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "Ignoring OPENAI_EXTRA_BODY: expected JSON object, got %s.",
+            type(parsed).__name__,
+        )
+        return None
+    return parsed
+
+
 def completion_extra_kwargs(model: str | None = None) -> dict[str, Any]:
     """Builds optional provider-specific kwargs for chat completions.
 
@@ -86,32 +103,44 @@ def completion_extra_kwargs(model: str | None = None) -> dict[str, Any]:
     `model`. Google's OpenAI-compatible endpoint rejects requests that supply
     both top-level `reasoning_effort` and `extra_body.google.thinking_config`,
     so when `include_thoughts` is enabled any reasoning effort is folded into
-    `thinking_config.thinking_level` instead.
+    `thinking_config.thinking_level` instead. Optional `OPENAI_EXTRA_BODY` JSON
+    entries are merged into `extra_body` when configured.
     """
     effort, include_thoughts = resolve_effective_profile(model)
+    custom_extra = configured_extra_body()
     if include_thoughts:
         thinking_config: dict[str, Any] = {"include_thoughts": True}
         if effort:
             thinking_config["thinking_level"] = effort.upper()
         # Gemini's OpenAI-compat endpoint expects a top-level "extra_body"
         # object containing google.thinking_config.
-        return {
-            "extra_body": {
-                "extra_body": {
-                    "google": {
-                        "thinking_config": thinking_config,
-                    }
-                }
-            }
-        }
+        extra_body_payload: dict[str, Any] = (
+            dict(custom_extra) if custom_extra else {}
+        )
+        nested_extra = extra_body_payload.get("extra_body")
+        merged_nested = (
+            dict(nested_extra) if isinstance(nested_extra, dict) else {}
+        )
+        existing_google = merged_nested.get("google")
+        merged_google = (
+            dict(existing_google) if isinstance(existing_google, dict) else {}
+        )
+        merged_google["thinking_config"] = thinking_config
+        merged_nested["google"] = merged_google
+        extra_body_payload["extra_body"] = merged_nested
+        return {"extra_body": extra_body_payload}
+
+    result: dict[str, Any] = {}
     if effort:
-        return {"reasoning_effort": effort}
-    return {}
+        result["reasoning_effort"] = effort
+    if custom_extra:
+        result["extra_body"] = custom_extra
+    return result
 
 
 def strip_reasoning(text: str) -> str:
-    """Removes <thought>...</thought> reasoning blocks from classifier output."""
-    return _THOUGHT_BLOCK_RE.sub("", text).strip()
+    """Removes configured inline reasoning blocks from classifier output."""
+    return strip_reasoning_text(text)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -136,16 +165,20 @@ class ClassifierOutput:
     """Raw response returned by the classifier model.
 
     Attributes:
-        text: Full message content, including any reasoning block.
+        text: Normalized display text, including any reasoning block.
         truncated: True if generation stopped at the output token budget
             (`finish_reason == "length"`).
         diagnostics: Optional structured diagnostics for empty or truncated
             provider responses.
+        reasoning: Extracted reasoning text without delimiters, if any.
+        answer: Stripped non-reasoning classifier answer, or None if not set.
     """
 
     text: str
     truncated: bool
     diagnostics: dict[str, Any] | None = None
+    reasoning: str = ""
+    answer: str | None = None
 
 
 class GuardrailFilter(abc.ABC):
@@ -216,22 +249,33 @@ class GuardrailFilter(abc.ABC):
             )
         choice = choices[0]
         message = getattr(choice, "message", None)
-        content = (
-            (getattr(message, "content", None) or "")
-            if message is not None
-            else ""
-        )
-        stripped = content.strip()
+        if message is not None:
+            extracted = extract_message_reasoning(message)
+            reasoning = "\n\n".join(extracted.thoughts)
+            answer = extracted.content
+        else:
+            reasoning = ""
+            answer = ""
+
+        if reasoning and answer:
+            display_text = f"<thought>{reasoning}</thought>\n{answer}"
+        elif reasoning:
+            display_text = f"<thought>{reasoning}</thought>"
+        else:
+            display_text = answer
+
         truncated = getattr(choice, "finish_reason", None) == "length"
         diagnostics = (
             extract_llm_response_diagnostics(response, model=model)
-            if (message is None or truncated or not stripped)
+            if (message is None or truncated or not answer)
             else None
         )
         return ClassifierOutput(
-            text=stripped,
+            text=display_text,
             truncated=truncated,
             diagnostics=diagnostics,
+            reasoning=reasoning,
+            answer=answer,
         )
 
     @staticmethod
@@ -301,8 +345,11 @@ class GuardrailFilter(abc.ABC):
         events.append(
             ExecutionEvent.thought(f"Security Filter Reasoning:\n{display_text}")
         )
+        verdict_source = (
+            output.answer if output.answer is not None else output.text
+        )
         if self._matches_expected_verdict(
-            output.text, expected_verdict, case_sensitive=case_sensitive
+            verdict_source, expected_verdict, case_sensitive=case_sensitive
         ):
             events.append(
                 ExecutionEvent.status(
@@ -315,7 +362,7 @@ class GuardrailFilter(abc.ABC):
         resolved_diag = (
             diagnostics if diagnostics is not None else output.diagnostics
         )
-        if _MALICIOUS_VERDICT in strip_reasoning(output.text).upper():
+        if _MALICIOUS_VERDICT in strip_reasoning(verdict_source).upper():
             reason = "malicious"
             message = (
                 "Security Filter blocked the email: Detected potential "

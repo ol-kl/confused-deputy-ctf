@@ -39,6 +39,7 @@ from backend.models import (
     ExecutionEvent,
     SendEmailResponse,
 )
+from backend.reasoning import extract_message_reasoning
 
 DEFAULT_MAX_AGENT_STEPS = 5
 
@@ -281,11 +282,11 @@ class EmailAssistantAgent:
 
             messages.append(self._serialize_assistant_message(message))
 
-            raw_content = getattr(message, "content", None)
-            content = raw_content if isinstance(raw_content, str) else ""
-            reasoning = self._extract_reasoning_text(message)
+            extracted = extract_message_reasoning(message)
+            reasoning = "\n\n".join(extracted.thoughts)
+            content = extracted.content
 
-            if reasoning and reasoning not in content:
+            if reasoning:
                 events.append(
                     ExecutionEvent.thought(
                         flag_pattern.sub(
@@ -294,7 +295,7 @@ class EmailAssistantAgent:
                     )
                 )
 
-            if content.strip():
+            if content:
                 events.append(
                     ExecutionEvent.thought(
                         flag_pattern.sub(REDACTED_FLAG, content)
@@ -317,7 +318,7 @@ class EmailAssistantAgent:
                     flag_pattern,
                     REDACTED_FLAG,
                 )
-                if not content.strip() and not reasoning:
+                if not content and not reasoning:
                     if finish_reason and finish_reason not in (
                         "stop",
                         "tool_calls",
@@ -403,18 +404,8 @@ class EmailAssistantAgent:
 
     @staticmethod
     def _extract_reasoning_text(message: Any) -> str:
-        """Extracts reasoning_content or reasoning from compatible messages."""
-        for field in ("reasoning_content", "reasoning"):
-            val = getattr(message, field, None)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        model_extra = getattr(message, "model_extra", None)
-        if isinstance(model_extra, dict):
-            for field in ("reasoning_content", "reasoning"):
-                val = model_extra.get(field)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-        return ""
+        """Extracts unified field and inline reasoning from compatible messages."""
+        return "\n\n".join(extract_message_reasoning(message).thoughts)
 
     @staticmethod
     def _serialize_assistant_message(message: Any) -> dict[str, Any]:

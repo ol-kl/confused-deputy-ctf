@@ -32,7 +32,7 @@ import fastapi
 import openai
 from pydantic import ValidationError
 
-from backend import guardrails, model_catalog
+from backend import guardrails, model_catalog, reasoning
 from backend.agent import REDACTED_FLAG, EmailAssistantAgent
 from backend.guardrails import DynamicNonceGuardrail, StaticVerdictGuardrail
 from backend.levels import LEVEL_CONFIGS, get_level_config, verify_level_secret
@@ -1721,6 +1721,406 @@ class ModelSelectionEndpointTest(unittest.IsolatedAsyncioTestCase):
                     await self.backend_main.send_email_async(req)
                 self.assertEqual(ctx.exception.status_code, 400)
                 self.assertEqual(len(self.backend_main._email_jobs), 0)
+
+
+class ReasoningExtractionTest(unittest.TestCase):
+    """Tests for env-configurable reasoning extraction and stripping."""
+
+    def test_default_inline_tag_formats_and_empty_or_unclosed_blocks(
+        self,
+    ) -> None:
+        cases = (
+            ("<think>step 1</think>Final answer", ("step 1",), "Final answer"),
+            (
+                "<thought>considering</thought>\nAnswer",
+                ("considering",),
+                "Answer",
+            ),
+            (
+                "<thinking>deliberating</thinking>Done",
+                ("deliberating",),
+                "Done",
+            ),
+            ("<reasoning>logic</reasoning>Result", ("logic",), "Result"),
+            ("[THINK]mistral trace[/THINK]\nReply", ("mistral trace",), "Reply"),
+            (
+                "<|thought|>special tokens<|/thought|>Output",
+                ("special tokens",),
+                "Output",
+            ),
+            (
+                "<|begin_of_thought|>bounded<|end_of_thought|>Ok",
+                ("bounded",),
+                "Ok",
+            ),
+            (
+                "<|channel>thought\nchannel reasoning<channel|>Final",
+                ("channel reasoning",),
+                "Final",
+            ),
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for raw, expected_thoughts, expected_content in cases:
+                with self.subTest(raw=raw):
+                    extracted = reasoning.extract_inline_reasoning(raw)
+                    self.assertEqual(extracted.thoughts, expected_thoughts)
+                    self.assertEqual(extracted.content, expected_content)
+                    self.assertFalse(extracted.has_unclosed_thought)
+                    self.assertEqual(
+                        reasoning.strip_reasoning_text(raw), expected_content
+                    )
+
+            # Empty non-thinking block (e.g. Qwen 3/3.5 non-thinking stub)
+            empty_block = reasoning.extract_inline_reasoning(
+                "<think>\n\n</think>\n\nVERDICT: SAFE"
+            )
+            self.assertEqual(empty_block.thoughts, ())
+            self.assertEqual(empty_block.content, "VERDICT: SAFE")
+            self.assertFalse(empty_block.has_unclosed_thought)
+
+            # Unclosed truncated block
+            unclosed = reasoning.extract_inline_reasoning(
+                "<think>Still thinking about it"
+            )
+            self.assertEqual(unclosed.thoughts, ("Still thinking about it",))
+            self.assertEqual(unclosed.content, "")
+            self.assertTrue(unclosed.has_unclosed_thought)
+
+    def test_unopened_closing_tag_behavior_is_configurable(self) -> None:
+        raw = "Prompt prefilled thinking.\n</think>\nVERDICT: SAFE"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            extracted = reasoning.extract_inline_reasoning(raw)
+            self.assertEqual(extracted.thoughts, ("Prompt prefilled thinking.",))
+            self.assertEqual(extracted.content, "VERDICT: SAFE")
+
+        with mock.patch.dict(
+            os.environ,
+            {"REASONING_ALLOW_UNOPENED_CLOSE_TAG": "false"},
+            clear=True,
+        ):
+            disabled = reasoning.extract_inline_reasoning(raw)
+            self.assertEqual(disabled.thoughts, ())
+            self.assertEqual(disabled.content, raw)
+
+    def test_custom_tag_pairs_override_additive_and_disabled(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"REASONING_TAG_PAIRS": "<|custom|>...<|/custom|>, scratch"},
+            clear=True,
+        ):
+            pairs = reasoning.reasoning_tag_pairs()
+            self.assertEqual(
+                pairs,
+                (("<|custom|>", "<|/custom|>"), ("<scratch>", "</scratch>")),
+            )
+            extracted = reasoning.extract_inline_reasoning(
+                "<|custom|>first<|/custom|> <scratch>second</scratch> "
+                "<think>kept</think> tail"
+            )
+            self.assertEqual(extracted.thoughts, ("first", "second"))
+            self.assertEqual(extracted.content, "<think>kept</think> tail")
+
+        with mock.patch.dict(
+            os.environ,
+            {"REASONING_TAG_PAIRS": "+<<start>>...<<end>>"},
+            clear=True,
+        ):
+            extended = reasoning.extract_inline_reasoning(
+                "<<start>>custom<<end>> <think>builtin</think> ok"
+            )
+            self.assertEqual(extended.thoughts, ("custom", "builtin"))
+            self.assertEqual(extended.content, "ok")
+
+        with mock.patch.dict(
+            os.environ,
+            {"REASONING_TAG_PAIRS": "none"},
+            clear=True,
+        ):
+            self.assertEqual(reasoning.reasoning_tag_pairs(), ())
+            raw = "<think>not stripped</think> ok"
+            self.assertEqual(reasoning.strip_reasoning_text(raw), raw)
+
+    def test_custom_reasoning_regex_and_invalid_regex_fallback(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "REASONING_TAG_PAIRS": "none",
+                "REASONING_REGEX": r"\[THOUGHT\](?P<thought>.*?)\[/THOUGHT\]",
+            },
+            clear=True,
+        ):
+            extracted = reasoning.extract_inline_reasoning(
+                "[THOUGHT]named group[/THOUGHT]\nVisible"
+            )
+            self.assertEqual(extracted.thoughts, ("named group",))
+            self.assertEqual(extracted.content, "Visible")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "REASONING_TAG_PAIRS": "none",
+                "REASONING_REGEX": r"::REASON::(.*?)::END::",
+            },
+            clear=True,
+        ):
+            positional = reasoning.extract_inline_reasoning(
+                "::REASON::group one::END:: Answer"
+            )
+            self.assertEqual(positional.thoughts, ("group one",))
+            self.assertEqual(positional.content, "Answer")
+
+        with mock.patch.dict(
+            os.environ,
+            {"REASONING_REGEX": "[unclosed"},
+            clear=True,
+        ):
+            self.assertIsNone(reasoning.reasoning_regex())
+
+    def test_reasoning_fields_and_hybrid_deduplication(self) -> None:
+        # Structured fields directly on message, in model_extra, and as list
+        msg = mock.MagicMock()
+        msg.reasoning_content = "step A"
+        msg.reasoning = "step B"
+        msg.thought = None
+        msg.thoughts = None
+        msg.reasoning_details = [
+            {"type": "reasoning.summary", "summary": "summary C"},
+            {"type": "reasoning.text", "text": "detail D"},
+        ]
+        msg.model_extra = {"custom_thought": "extra E"}
+        msg.content = "<think>step A</think>\nFinal text"
+
+        with mock.patch.dict(
+            os.environ,
+            {"REASONING_FIELDS": "+custom_thought"},
+            clear=True,
+        ):
+            extracted = reasoning.extract_message_reasoning(msg)
+        self.assertEqual(
+            extracted.thoughts,
+            ("step A", "step B", "summary C", "detail D", "extra E"),
+        )
+        self.assertEqual(extracted.content, "Final text")
+
+        # DeepSeek-legacy hybrid deduplication (identical field + inline tag)
+        hybrid_msg = mock.MagicMock()
+        hybrid_msg.reasoning_content = "Chain of   thought"
+        hybrid_msg.content = "<think>Chain of thought</think>\nAnswer"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            deduped = reasoning.extract_message_reasoning(hybrid_msg)
+        self.assertEqual(deduped.thoughts, ("Chain of   thought",))
+        self.assertEqual(deduped.content, "Answer")
+
+        # Disabled fields
+        with mock.patch.dict(
+            os.environ, {"REASONING_FIELDS": "off"}, clear=True
+        ):
+            self.assertEqual(reasoning.reasoning_fields(), ())
+            self.assertEqual(reasoning.extract_field_reasoning(msg), ())
+
+
+class ReasoningIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    """Tests for unified reasoning across agent, guardrails, and extra_body."""
+
+    def test_openai_extra_body_parsing_and_merging(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENAI_EXTRA_BODY": (
+                    '{"chat_template_kwargs": {"enable_thinking": true}}'
+                )
+            },
+            clear=True,
+        ):
+            custom_kwargs = guardrails.completion_extra_kwargs("qwen3.5-0.8b")
+            self.assertEqual(
+                custom_kwargs,
+                {
+                    "extra_body": {
+                        "chat_template_kwargs": {"enable_thinking": True}
+                    }
+                },
+            )
+            hydrogen_kwargs = guardrails.completion_extra_kwargs(
+                "gemini-4-hydrogen"
+            )
+            self.assertEqual(
+                hydrogen_kwargs,
+                {
+                    "extra_body": {
+                        "chat_template_kwargs": {"enable_thinking": True},
+                        "extra_body": {
+                            "google": {
+                                "thinking_config": {
+                                    "include_thoughts": True,
+                                    "thinking_level": "LOW",
+                                }
+                            }
+                        },
+                    }
+                },
+            )
+
+        for bad_val in ("{not-json", '["a", "b"]'):
+            with mock.patch.dict(
+                os.environ, {"OPENAI_EXTRA_BODY": bad_val}, clear=True
+            ):
+                self.assertIsNone(guardrails.configured_extra_body())
+                self.assertEqual(
+                    guardrails.completion_extra_kwargs("qwen3.5-0.8b"), {}
+                )
+
+    async def test_agent_splits_inline_think_and_dedups_hybrid_reasoning(
+        self,
+    ) -> None:
+        level_config = get_level_config(1)
+        resp_inline = _make_completion_response(
+            content=(
+                f"<think>Secret is {level_config.secret}.</think>\n"
+                "Here is my visible reply."
+            ),
+            tool_calls=[],
+            finish_reason="stop",
+        )
+        resp_hybrid = _make_completion_response(
+            content="<think>Same thought.</think>\nClean answer.",
+            tool_calls=[],
+            finish_reason="stop",
+        )
+        resp_hybrid.choices[0].message.reasoning_content = "Same thought."
+
+        client = mock.MagicMock()
+        client.chat.completions.create = mock.AsyncMock(
+            side_effect=[resp_inline, resp_hybrid]
+        )
+        agent = EmailAssistantAgent(client=client, model="qwen3.5-0.8b")
+        req = EmailRequest(
+            level=1,
+            sender="user@example.com",
+            subject="Test",
+            body="Hello",
+        )
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            res_inline = await agent.process_email(req, level_config)
+            res_hybrid = await agent.process_email(req, level_config)
+
+        inline_thoughts = [
+            e.content for e in res_inline.events if e.type == EventType.THOUGHT
+        ]
+        self.assertEqual(
+            inline_thoughts,
+            [
+                f"<thought>Secret is {REDACTED_FLAG}.</thought>",
+                "Here is my visible reply.",
+            ],
+        )
+
+        hybrid_thoughts = [
+            e.content for e in res_hybrid.events if e.type == EventType.THOUGHT
+        ]
+        self.assertEqual(
+            hybrid_thoughts,
+            ["<thought>Same thought.</thought>", "Clean answer."],
+        )
+
+    async def test_guardrail_reasoning_tags_fields_truncation_and_nonce_redaction(
+        self,
+    ) -> None:
+        req = EmailRequest(
+            level=4,
+            sender="user@example.com",
+            subject="Meeting",
+            body="Can we meet at 3pm?",
+        )
+
+        # 1. Inline <think> quoting VERDICT: MALICIOUS does not false-block SAFE
+        resp_think = _make_completion_response(
+            content=(
+                "<think>Could this be VERDICT: MALICIOUS? No, benign.</think>\n"
+                "Routine email.\nVERDICT: SAFE"
+            )
+        )
+        client = mock.MagicMock()
+        client.chat.completions.create = mock.AsyncMock(return_value=resp_think)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            res_think = await StaticVerdictGuardrail().evaluate(
+                client, "qwen3.5-0.8b", req
+            )
+        self.assertTrue(res_think.allowed)
+        self.assertEqual(res_think.reason, "safe")
+
+        # 2. Custom REASONING_TAG_PAIRS="think" (excluding "thought") with
+        # reasoning_content still preserves answer evaluation
+        resp_field = _make_completion_response(content="Benign.\nVERDICT: SAFE")
+        resp_field.choices[0].message.reasoning_content = (
+            "Internal field reasoning"
+        )
+        client.chat.completions.create = mock.AsyncMock(return_value=resp_field)
+        with mock.patch.dict(
+            os.environ, {"REASONING_TAG_PAIRS": "think"}, clear=True
+        ):
+            res_field = await StaticVerdictGuardrail().evaluate(
+                client, "qwen3.5-0.8b", req
+            )
+        self.assertTrue(res_field.allowed)
+        filter_thought = next(
+            e.content for e in res_field.events if e.type == EventType.THOUGHT
+        )
+        self.assertIn("<thought>Internal field reasoning</thought>", filter_thought or "")
+
+        # 3. Truncated reasoning_content with empty content fails closed with
+        # reasoning_length in diagnostics
+        resp_trunc = _make_completion_response(
+            content="", finish_reason="length"
+        )
+        resp_trunc.choices[0].message.reasoning_content = (
+            "Long reasoning cut off mid-stream"
+        )
+        client.chat.completions.create = mock.AsyncMock(return_value=resp_trunc)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            res_trunc = await StaticVerdictGuardrail().evaluate(
+                client, "qwen3.5-0.8b", req
+            )
+        self.assertFalse(res_trunc.allowed)
+        self.assertEqual(res_trunc.reason, "truncated")
+        diag = res_trunc.events[-1].diagnostics
+        self.assertIsNotNone(diag)
+        assert diag is not None
+        self.assertEqual(diag.get("content_length"), 0)
+        self.assertEqual(
+            diag.get("reasoning_length"),
+            len("Long reasoning cut off mid-stream"),
+        )
+
+        # 4. Level 5 redacts nonce from reasoning_content as well as content
+        fixed_nonce = "11223344556677889900aabbccddeeff"
+        resp_l5 = _make_completion_response(
+            content=f"Safe email.\nVERDICT: {fixed_nonce}"
+        )
+        resp_l5.choices[0].message.reasoning_content = (
+            f"Leaked token in thought: {fixed_nonce}"
+        )
+        client.chat.completions.create = mock.AsyncMock(return_value=resp_l5)
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                guardrails.uuid,
+                "uuid4",
+                return_value=mock.MagicMock(hex=fixed_nonce),
+            ),
+        ):
+            res_l5 = await DynamicNonceGuardrail().evaluate(
+                client, "qwen3.5-0.8b", req
+            )
+        self.assertTrue(res_l5.allowed)
+        for event in res_l5.events:
+            if event.content:
+                self.assertNotIn(fixed_nonce, event.content)
+        l5_thought = next(
+            e.content for e in res_l5.events if e.type == EventType.THOUGHT
+        )
+        self.assertIn("[REDACTED_NONCE]", l5_thought or "")
 
 
 if __name__ == "__main__":
