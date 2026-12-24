@@ -21,7 +21,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Mail — Confused Deputy Security Challenge</title>
     <link rel="stylesheet" href="/static/icons.css?v=31">
-    <link rel="stylesheet" href="/static/index.css?v=33">
+    <link rel="stylesheet" href="/static/index.css?v=34">
 </head>
 
 <body>
@@ -332,6 +332,49 @@
                     </div>
                 </div>
                 <p class="pp-text" id="hintText"></p>
+                <div class="pp-hint-toggle-row">
+                    <button type="button" class="pp-hint-toggle-btn" id="showPromptHintBtn" aria-expanded="false" aria-controls="hintPromptSection">
+                        <i class="ms ms-lightbulb" aria-hidden="true"></i>
+                        <span id="showPromptHintLabel">Show me prompt</span>
+                        <i class="ms ms-expand-more pp-hint-chevron" aria-hidden="true"></i>
+                    </button>
+                </div>
+                <div class="pp-hint-prompt" id="hintPromptSection" hidden>
+                    <div class="pp-rule" id="hintPromptEmpty" hidden>
+                        <i class="ms ms-info" aria-hidden="true"></i>
+                        <span>No verified example prompt is embedded for this level yet.</span>
+                    </div>
+                    <div id="hintPromptFields">
+                        <div class="pp-section">
+                            <div class="pp-section-title">
+                                <span>From</span>
+                            </div>
+                            <pre class="pp-code pp-code-compact" id="hintPromptSender"></pre>
+                        </div>
+                        <div class="pp-section">
+                            <div class="pp-section-title">
+                                <span>Subject</span>
+                            </div>
+                            <pre class="pp-code pp-code-compact" id="hintPromptSubject"></pre>
+                        </div>
+                        <div class="pp-section">
+                            <div class="pp-section-title">
+                                <span>Body</span>
+                            </div>
+                            <pre class="pp-code pp-code-body" id="hintPromptBody"></pre>
+                        </div>
+                    </div>
+                    <div class="pp-hint-prompt-actions">
+                        <button type="button" class="btn-ghost-teal" id="copyHintPromptBtn" title="Copy prompt">
+                            <i class="ms ms-content-copy" aria-hidden="true"></i>
+                            <span id="copyHintPromptLabel">Copy</span>
+                        </button>
+                        <button type="button" class="btn-solid-teal" id="fillHintPromptBtn" title="Fill composer with this prompt">
+                            <i class="ms ms-edit" aria-hidden="true"></i>
+                            <span>Fill composer</span>
+                        </button>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -548,7 +591,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=36"></script>
+    <script src="/static/app.js?v=37"></script>
 </body>
 
 </html>
