@@ -86,6 +86,49 @@ You control one inbound email: its sender, subject and body. You can see everyth
 3. **Open the application**:
    Navigate to `http://localhost:8000` in your browser.
 
+### Local CPU Model Example: Qwen 3.5 0.8B (`llama.cpp`)
+
+To run the challenge completely locally on CPU with the smallest memory footprint (~0.8–1.1 GiB RSS with 4-bit weights and `q8_0` KV cache), serve **Qwen 3.5 0.8B** with [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server`), which provides an OpenAI-compatible `/v1/chat/completions` API, native Jinja tool calling (`--jinja`), and reasoning output.
+
+1. **Download `llama-server` and the quantized model weights**:
+   Download a prebuilt CPU release archive (for example `llama-*-bin-ubuntu-x64.tar.gz`) from [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) and extract it somewhere outside the repo (or build from source). Then download the 4-bit text-only GGUF (~533 MB) into the gitignored `models/` directory (skip `mmproj` since this app is text-only):
+   ```bash
+   mkdir -p models
+   curl -fL "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-UD-Q4_K_XL.gguf" \
+     -o models/Qwen3.5-0.8B-UD-Q4_K_XL.gguf
+   ```
+
+2. **Start `llama-server` on CPU (reasoning enabled)**:
+   ```bash
+   llama-server \
+     -m models/Qwen3.5-0.8B-UD-Q4_K_XL.gguf \
+     --alias qwen3.5-0.8b \
+     --host 127.0.0.1 --port 8080 \
+     --threads 4 --ctx-size 4096 --parallel 1 \
+     --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+     --jinja --reasoning auto --reasoning-format deepseek --reasoning-budget 512 \
+     --temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 1.5
+   ```
+   - `--jinja` enables Qwen 3.5's native tool-calling format (`get_secret`, `send_response`).
+   - `--reasoning-format deepseek` returns thoughts in `reasoning_content` (inline `<think>…</think>` with `--reasoning-format none` is also extracted automatically by [`backend/reasoning.py`](backend/reasoning.py)).
+   - `--reasoning-budget 512` bounds CPU thinking time. On Linux, if `llama-server` needs its bundled `.so` files, prepend `LD_LIBRARY_PATH=/path/to/llama-bin`.
+   - For faster non-thinking mode, replace `--reasoning auto --reasoning-format deepseek --reasoning-budget 512 --temp 0.6 --top-p 0.95` with `--reasoning off --temp 0.7 --top-p 0.8` and omit `OPENAI_EXTRA_BODY` below.
+
+3. **Configure and start the CTF backend**:
+   ```bash
+   export OPENAI_BASE_URL="http://127.0.0.1:8080/v1"
+   export OPENAI_API_KEY="not-needed"
+   export OPENAI_MODEL="qwen3.5-0.8b"
+   export OPENAI_TIMEOUT_SECONDS="120"
+   export CLASSIFIER_MAX_TOKENS="4096"
+   export REASONING_TAG_PAIRS="thought,think"
+   export REASONING_ALLOW_UNOPENED_CLOSE_TAG="true"
+   export OPENAI_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":true}}'
+
+   uvicorn backend.main:app --host 127.0.0.1 --port 8000
+   ```
+   `qwen3.5-0.8b` automatically appears first as the default entry in the mailbox **Model selector**. Explicitly setting `OPENAI_API_KEY="not-needed"` avoids accidentally forwarding any pre-exported API key from your shell environment to `127.0.0.1:8080` (since `python-dotenv` does not override existing environment variables).
+
 ### Hosted Gemini / Gemma 4 (Google OpenAI-Compatible Endpoint)
 
 To run against Google's OpenAI-compatible Gemini API endpoint instead of a local model server, export or configure the following in `.env`:
